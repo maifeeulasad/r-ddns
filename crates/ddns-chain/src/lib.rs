@@ -26,10 +26,14 @@ pub mod tx;
 pub mod block;
 pub mod genesis;
 pub mod codec;
+pub mod state;
+pub mod transition;
 
 pub use error::ChainError;
 pub use role::Role;
-pub use registry::RegistryId;
-pub use tx::{Transaction, SignedTx};
+pub use registry::{RegistryId, RegistryRecord};
+pub use tx::{DomainRecord, SignedTx, Transaction};
 pub use block::{Block, BlockHeader};
 pub use genesis::Genesis;
+pub use state::{MemState, SledState, StateMut, StateView};
+pub use transition::StateTransition;
