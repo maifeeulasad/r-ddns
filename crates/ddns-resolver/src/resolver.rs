@@ -29,25 +29,16 @@ impl ChainResolver {
 
 impl DomainResolver for ChainResolver {
     fn resolve(&self, domain: &str) -> Option<String> {
-        let registries = self.chain.state.list_registries().ok()?;
-        for r in registries {
-            if let Ok(Some(ip)) = self.chain.state.get_domain(&r.id, domain) {
-                return Some(ip);
-            }
-        }
-        None
+        // Reverse index: one prefix scan, independent of registry count.
+        let hits = self.chain.state.resolve_domain_everywhere(domain).ok()?;
+        hits.into_iter().next().map(|(_, ip)| ip)
     }
 
     fn resolve_all(&self, domain: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let Ok(registries) = self.chain.state.list_registries() else {
-            return out;
-        };
-        for r in registries {
-            if let Ok(Some(ip)) = self.chain.state.get_domain(&r.id, domain) {
-                out.push(ip);
-            }
-        }
-        out
+        self.chain
+            .state
+            .resolve_domain_everywhere(domain)
+            .map(|v| v.into_iter().map(|(_, ip)| ip).collect())
+            .unwrap_or_default()
     }
 }

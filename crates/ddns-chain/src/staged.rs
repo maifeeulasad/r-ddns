@@ -349,6 +349,48 @@ impl<'a, B: StateView + ?Sized> StateView for StagedState<'a, B> {
         self.base.is_admin(addr)
     }
 
+    fn resolve_domain_everywhere(
+        &self,
+        target_domain: &str,
+    ) -> Result<Vec<(RegistryId, String)>, ChainError> {
+        // Start with whatever the base knows via its own index.
+        let mut map: BTreeMap<[u8; 20], Option<String>> = BTreeMap::new();
+        for (id, ip) in self.base.resolve_domain_everywhere(target_domain)? {
+            map.insert(id.as_address().0, Some(ip));
+        }
+        // Overlay edits for this exact domain — one block's worth of
+        // ops, cheap to scan linearly.
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        for (k, op) in &o.domains {
+            // dom_key: b"dom:" (4) + 20 addr + b":" + domain bytes.
+            if k.len() < 4 + 20 + 1 || !k.starts_with(b"dom:") {
+                continue;
+            }
+            let d = match std::str::from_utf8(&k[4 + 20 + 1..]) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if d != target_domain {
+                continue;
+            }
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes.copy_from_slice(&k[4..4 + 20]);
+            match op {
+                Op::Put(ip) => {
+                    map.insert(addr_bytes, Some(ip.clone()));
+                }
+                Op::Delete => {
+                    map.insert(addr_bytes, None);
+                }
+            }
+        }
+        drop(o);
+        Ok(map
+            .into_iter()
+            .filter_map(|(a, v)| v.map(|ip| (RegistryId::new(Address(a)), ip)))
+            .collect())
+    }
+
     fn list_admins(&self) -> Result<Vec<(Address, PublicKey)>, ChainError> {
         let mut map: BTreeMap<Vec<u8>, Option<PublicKey>> = BTreeMap::new();
         for (addr, pk) in self.base.list_admins()? {

@@ -464,6 +464,101 @@ fn cannot_remove_the_last_admin() {
 }
 
 #[test]
+fn reverse_index_finds_domain_across_registries() {
+    use ddns_chain::registry::RegistryId;
+    let (g, admin, _owner, st) = setup();
+    let tr = StateTransition::new(&st, &g, 1);
+
+    // Two registries both register the same name to different IPs.
+    let o1 = KeyPair::generate();
+    let o2 = KeyPair::generate();
+    let a1 = Address::from_public_key(&o1.public());
+    let a2 = Address::from_public_key(&o2.public());
+    let r1 = RegistryId::new(a1);
+    let r2 = RegistryId::new(a2);
+
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::CreateRegistry { owner: a1, nonce: 0 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::CreateRegistry { owner: a2, nonce: 1 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::RegisterDomain {
+                registry: r1,
+                domain: "shared.example".into(),
+                ip: "10.0.0.1".into(),
+                nonce: 0,
+            },
+            &o1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::RegisterDomain {
+                registry: r2,
+                domain: "shared.example".into(),
+                ip: "10.0.0.2".into(),
+                nonce: 0,
+            },
+            &o2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // The index returns both, in deterministic byte-sorted order.
+    let hits = st.resolve_domain_everywhere("shared.example").unwrap();
+    assert_eq!(hits.len(), 2);
+    let ips: Vec<String> = hits.iter().map(|(_, ip)| ip.clone()).collect();
+    assert!(ips.contains(&"10.0.0.1".to_string()));
+    assert!(ips.contains(&"10.0.0.2".to_string()));
+
+    // Unregister from r1 — the index entry is withdrawn, only r2 left.
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::UnregisterDomain {
+                registry: r1,
+                domain: "shared.example".into(),
+                nonce: 1,
+            },
+            &o1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let hits = st.resolve_domain_everywhere("shared.example").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].1, "10.0.0.2");
+
+    // Delete r2 — the index entry cascades out.
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::DeleteRegistry { registry: r2, nonce: 2 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let hits = st.resolve_domain_everywhere("shared.example").unwrap();
+    assert!(hits.is_empty());
+}
+
+#[test]
 fn state_root_changes_on_writes() {
     let (g, admin, owner, st) = setup();
     let owner_addr = Address::from_public_key(&owner.public());
