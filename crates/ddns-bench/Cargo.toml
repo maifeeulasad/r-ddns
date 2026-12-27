@@ -1,0 +1,25 @@
+# ddns-bench: benchmark harness mirroring the prior Hardhat results.
+# Author: Maifee Ul Asad <maifeeulasad@gmail.com>
+
+[package]
+name = "ddns-bench"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Benchmarks for r-ddns, shaped to match prior Hardhat benchmark-results.json."
+
+[[bin]]
+name = "ddns-bench"
+path = "src/main.rs"
+
+[dependencies]
+ddns-crypto    = { workspace = true }
+ddns-chain     = { workspace = true }
+ddns-consensus = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+anyhow         = { workspace = true }
+tempfile       = "3"
+rand           = { workspace = true }

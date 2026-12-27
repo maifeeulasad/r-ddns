@@ -11,6 +11,7 @@ members = [
     "crates/ddns-p2p",
     "crates/ddns-node",
     "crates/ddns-resolver",
+    "crates/ddns-bench",
 ]
 
 [workspace.package]
