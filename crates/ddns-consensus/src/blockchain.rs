@@ -22,6 +22,7 @@ use crate::error::ConsensusError;
 pub struct Head {
     pub height: u64,
     pub hash: Hash,
+    pub timestamp_ms: i64,
 }
 
 pub struct Blockchain<S: StateMut, E: ConsensusEngine> {
@@ -34,7 +35,11 @@ pub struct Blockchain<S: StateMut, E: ConsensusEngine> {
 impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
     /// Create a fresh blockchain whose head is the genesis hash at height 0.
     pub fn new(genesis: Genesis, state: S, engine: E) -> Result<Self, ConsensusError> {
-        let head = Head { height: 0, hash: genesis.hash()? };
+        let head = Head {
+            height: 0,
+            hash: genesis.hash()?,
+            timestamp_ms: genesis.timestamp_ms,
+        };
         Ok(Blockchain {
             genesis,
             state,
@@ -49,6 +54,10 @@ impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
 
     pub fn head_hash(&self) -> Hash {
         self.head.lock().unwrap().hash
+    }
+
+    pub fn head_timestamp_ms(&self) -> i64 {
+        self.head.lock().unwrap().timestamp_ms
     }
 
     /// Validate and apply a block produced by the current proposer.
@@ -68,6 +77,13 @@ impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
         if block.header.prev_hash != head.hash {
             return Err(ConsensusError::BadPrevHash {
                 height: block.header.height,
+            });
+        }
+        if block.header.timestamp_ms < head.timestamp_ms {
+            return Err(ConsensusError::NonMonotonicTimestamp {
+                height: block.header.height,
+                head_ms: head.timestamp_ms,
+                got_ms: block.header.timestamp_ms,
             });
         }
         drop(head);
@@ -92,6 +108,7 @@ impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
         let mut head = self.head.lock().unwrap();
         head.height = block.header.height;
         head.hash = hash;
+        head.timestamp_ms = block.header.timestamp_ms;
         Ok(())
     }
 
@@ -104,10 +121,17 @@ impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
         timestamp_ms: i64,
         proposer: &P,
     ) -> Result<Block, ConsensusError> {
-        let (height, prev_hash) = {
+        let (height, prev_hash, head_ts) = {
             let head = self.head.lock().unwrap();
-            (head.height + 1, head.hash)
+            (head.height + 1, head.hash, head.timestamp_ms)
         };
+        if timestamp_ms < head_ts {
+            return Err(ConsensusError::NonMonotonicTimestamp {
+                height,
+                head_ms: head_ts,
+                got_ms: timestamp_ms,
+            });
+        }
 
         // Dry-run: apply txs to state, compute root, build block.
         let tr = StateTransition::new(&self.state, &self.genesis, height);
@@ -126,6 +150,7 @@ impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
         let mut head = self.head.lock().unwrap();
         head.height = height;
         head.hash = hash;
+        head.timestamp_ms = timestamp_ms;
         Ok(block)
     }
 }

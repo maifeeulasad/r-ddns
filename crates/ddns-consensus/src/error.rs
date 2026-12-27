@@ -26,4 +26,11 @@ pub enum ConsensusError {
 
     #[error("state_root mismatch at height {height}")]
     BadStateRoot { height: u64 },
+
+    #[error("block timestamp went backwards at height {height}: head={head_ms}, got={got_ms}")]
+    NonMonotonicTimestamp {
+        height: u64,
+        head_ms: i64,
+        got_ms: i64,
+    },
 }

@@ -67,6 +67,38 @@ fn block_from_non_authority_rejected() {
 }
 
 #[test]
+fn block_with_backwards_timestamp_is_rejected() {
+    let admin = KeyPair::generate();
+    let owner = KeyPair::generate();
+    let chain = make_chain(&admin);
+
+    // First block at ts=100.
+    let t1 = SignedTx::sign(
+        Transaction::CreateRegistry {
+            owner: Address::from_public_key(&owner.public()),
+            nonce: 0,
+        },
+        &admin,
+    )
+    .unwrap();
+    chain.produce_block(vec![t1], 100, &admin).unwrap();
+
+    // Second block at ts=50 (earlier) must be rejected before any state
+    // write lands.
+    let t2 = SignedTx::sign(
+        Transaction::CreateRegistry {
+            owner: Address::from_public_key(&KeyPair::generate().public()),
+            nonce: 1,
+        },
+        &admin,
+    )
+    .unwrap();
+    assert!(chain.produce_block(vec![t2], 50, &admin).is_err());
+    assert_eq!(chain.head_height(), 1);
+    assert_eq!(chain.head_timestamp_ms(), 100);
+}
+
+#[test]
 fn registered_domain_is_resolvable_after_block() {
     use ddns_chain::{registry::RegistryId, StateView};
     let admin = KeyPair::generate();
