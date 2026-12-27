@@ -177,6 +177,84 @@ fn delete_registry_cascades_domains() {
 }
 
 #[test]
+fn malformed_ip_is_rejected() {
+    let (g, admin, owner, st) = setup();
+    let owner_addr = Address::from_public_key(&owner.public());
+    let id = RegistryId::new(owner_addr);
+    let tr = StateTransition::new(&st, &g, 1);
+
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::CreateRegistry { owner: owner_addr, nonce: 0 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // RegisterDomain with a non-IP value → rejected.
+    let bad = SignedTx::sign(
+        Transaction::RegisterDomain {
+            registry: id,
+            domain: "example.com".into(),
+            ip: "not-an-ip".into(),
+            nonce: 0,
+        },
+        &owner,
+    )
+    .unwrap();
+    assert!(tr.apply(&bad).is_err());
+    assert!(st.get_domain(&id, "example.com").unwrap().is_none());
+
+    // Valid IP accepted, then UpdateDomain with garbage rejected.
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::RegisterDomain {
+                registry: id,
+                domain: "example.com".into(),
+                ip: "1.2.3.4".into(),
+                nonce: 0,
+            },
+            &owner,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_upd = SignedTx::sign(
+        Transaction::UpdateDomain {
+            registry: id,
+            domain: "example.com".into(),
+            new_ip: "also-not-an-ip".into(),
+            nonce: 1,
+        },
+        &owner,
+    )
+    .unwrap();
+    assert!(tr.apply(&bad_upd).is_err());
+    assert_eq!(
+        st.get_domain(&id, "example.com").unwrap().as_deref(),
+        Some("1.2.3.4"),
+    );
+
+    // IPv6 is accepted.
+    let v6 = SignedTx::sign(
+        Transaction::UpdateDomain {
+            registry: id,
+            domain: "example.com".into(),
+            new_ip: "2001:db8::1".into(),
+            nonce: 2,
+        },
+        &owner,
+    )
+    .unwrap();
+    tr.apply(&v6).unwrap();
+    assert_eq!(
+        st.get_domain(&id, "example.com").unwrap().as_deref(),
+        Some("2001:db8::1"),
+    );
+}
+
+#[test]
 fn state_root_changes_on_writes() {
     let (g, admin, owner, st) = setup();
     let owner_addr = Address::from_public_key(&owner.public());

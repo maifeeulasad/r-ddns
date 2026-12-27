@@ -132,6 +132,7 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
         }
         for e in entries {
             validate_domain(&e.domain)?;
+            validate_ip(&e.ip)?;
             self.state.put_domain(registry, &e.domain, &e.ip)?;
         }
         Ok(())
@@ -175,6 +176,7 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
     ) -> Result<(), ChainError> {
         self.require_registry_owner(stx, registry, "RegisterDomain")?;
         validate_domain(domain)?;
+        validate_ip(ip)?;
         if self.state.get_domain(registry, domain)?.is_some() {
             return Err(ChainError::InvalidTx(format!(
                 "domain {domain} already registered in {registry}"
@@ -191,6 +193,7 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
         new_ip: &str,
     ) -> Result<(), ChainError> {
         self.require_registry_owner(stx, registry, "UpdateDomain")?;
+        validate_ip(new_ip)?;
         if self.state.get_domain(registry, domain)?.is_none() {
             return Err(ChainError::InvalidTx(format!(
                 "domain {domain} not registered in {registry}"
@@ -228,6 +231,19 @@ fn validate_domain(d: &str) -> Result<(), ChainError> {
     {
         return Err(ChainError::InvalidDomain(format!(
             "illegal characters in {d}"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject IP strings the DNS layer would silently drop: anything that is
+/// not a parseable IPv4 or IPv6 address. Catching this here keeps bad
+/// records out of the chain entirely instead of surfacing as NXDOMAIN at
+/// resolve time.
+fn validate_ip(ip: &str) -> Result<(), ChainError> {
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(ChainError::InvalidTx(format!(
+            "value {ip:?} is not a valid IP address"
         )));
     }
     Ok(())
