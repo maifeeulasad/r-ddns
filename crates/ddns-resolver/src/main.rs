@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use ddns_chain::Genesis;
-use ddns_crypto::KeyPair;
+use ddns_chain::{registry::RegistryId, Genesis, SignedTx, Transaction};
+use ddns_crypto::{Address, KeyPair};
 use ddns_node::{Node, NodeConfig};
 use ddns_resolver::{ChainResolver, DnsServer};
 
@@ -44,6 +44,13 @@ struct Cli {
     /// resolver. For system-DNS replacement, always set this.
     #[arg(long)]
     upstream: Option<SocketAddr>,
+
+    /// Seed one or more (domain=ip) registrations at startup, acting as
+    /// admin. Requires this node to be an admin & authority in the given
+    /// genesis. Mainly for self-contained demos on a single VM.
+    /// Example: --bootstrap r-ddns.local=127.0.0.1 --bootstrap vm.local=10.0.0.1
+    #[arg(long)]
+    bootstrap: Vec<String>,
 }
 
 #[tokio::main]
@@ -77,6 +84,10 @@ async fn main() -> Result<()> {
     let node = Arc::new(Node::new(cfg, genesis, key)?);
     node.clone().start().await?;
 
+    if !cli.bootstrap.is_empty() {
+        seed_bootstrap(&node, &cli.bootstrap).await?;
+    }
+
     let resolver = Arc::new(ChainResolver::new(node.state_view()));
     let mut dns = DnsServer::new(cli.dns, resolver);
     if let Some(up) = cli.upstream {
@@ -100,3 +111,52 @@ async fn main() -> Result<()> {
         tracing::info!(status = %node.status(), "heartbeat");
     }
 }
+
+/// Register each `domain=ip` pair under a local admin-owned registry.
+/// Only used for self-contained single-VM demos.
+async fn seed_bootstrap(node: &Node, pairs: &[String]) -> Result<()> {
+    let admin_addr = Address::from_public_key(&node.key.public());
+    let registry_id = RegistryId::new(admin_addr);
+
+    // Idempotent: skip CreateRegistry if it already exists on-chain
+    // (e.g. across restarts of this VM demo).
+    let existing = node
+        .chain
+        .state
+        .list_registries()
+        .map_err(|e| anyhow::anyhow!("state: {e}"))?;
+    if !existing.iter().any(|r| r.id == registry_id) {
+        let tx = SignedTx::sign(
+            Transaction::CreateRegistry { owner: admin_addr, nonce: 0 },
+            &node.key,
+        )
+        .map_err(|e| anyhow::anyhow!("sign: {e}"))?;
+        node.submit_local_tx(tx).await?;
+    }
+
+    for (idx, raw) in pairs.iter().enumerate() {
+        let (domain, ip) = match raw.split_once('=') {
+            Some(p) => p,
+            None => {
+                tracing::warn!(raw, "bootstrap entry missing '=' - skipping");
+                continue;
+            }
+        };
+        let tx = SignedTx::sign(
+            Transaction::RegisterDomain {
+                registry: registry_id,
+                domain: domain.to_string(),
+                ip: ip.to_string(),
+                nonce: 1 + idx as u64,
+            },
+            &node.key,
+        )
+        .map_err(|e| anyhow::anyhow!("sign: {e}"))?;
+        node.submit_local_tx(tx).await?;
+        tracing::info!(domain, ip, "bootstrap register queued");
+    }
+    Ok(())
+}
+
+// trait import used above
+use ddns_chain::StateView;
