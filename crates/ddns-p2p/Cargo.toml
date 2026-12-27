@@ -1,0 +1,26 @@
+# ddns-p2p: peer-to-peer gossip layer for r-ddns.
+# Author: Maifee Ul Asad <maifeeulasad@gmail.com>
+
+[package]
+name = "ddns-p2p"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tokio-based gossip overlay for propagating SignedTx and Block messages."
+
+[dependencies]
+ddns-crypto = { workspace = true }
+ddns-chain  = { workspace = true }
+serde       = { workspace = true }
+bincode     = { workspace = true }
+tokio       = { workspace = true }
+async-trait = { workspace = true }
+anyhow      = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
+futures     = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
