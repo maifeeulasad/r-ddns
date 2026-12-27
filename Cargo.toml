@@ -5,12 +5,6 @@
 resolver = "2"
 members = [
     "crates/ddns-crypto",
-    "crates/ddns-chain",
-    "crates/ddns-consensus",
-    "crates/ddns-p2p",
-    "crates/ddns-node",
-    "crates/ddns-resolver",
-    "crates/ddns-cli",
 ]
 
 [workspace.package]
