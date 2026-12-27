@@ -37,6 +37,13 @@ struct Cli {
     /// DNS listen address; use "127.0.0.1:5353" to avoid needing root.
     #[arg(long, default_value = "127.0.0.1:5353")]
     dns: SocketAddr,
+
+    /// Upstream DNS server for non-chain queries. If omitted, the
+    /// resolver is chain-only and returns NXDOMAIN for anything not
+    /// registered on-chain — which is UNSAFE for use as a system
+    /// resolver. For system-DNS replacement, always set this.
+    #[arg(long)]
+    upstream: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -71,7 +78,16 @@ async fn main() -> Result<()> {
     node.clone().start().await?;
 
     let resolver = Arc::new(ChainResolver::new(node.state_view()));
-    let dns = DnsServer::new(cli.dns, resolver);
+    let mut dns = DnsServer::new(cli.dns, resolver);
+    if let Some(up) = cli.upstream {
+        dns = dns.with_upstream(up);
+        tracing::info!(upstream = %up, "dns upstream fallback enabled");
+    } else {
+        tracing::warn!(
+            "no --upstream set: non-chain queries will return NXDOMAIN. \
+             Do NOT point /etc/resolv.conf at this server without --upstream."
+        );
+    }
 
     tokio::spawn(async move {
         if let Err(e) = dns.run().await {
