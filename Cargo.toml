@@ -7,6 +7,7 @@ members = [
     "crates/ddns-crypto",
     "crates/ddns-chain",
     "crates/ddns-consensus",
+    "crates/ddns-cli",
 ]
 
 [workspace.package]
