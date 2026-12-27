@@ -51,13 +51,13 @@ impl PublicKey {
         Ok(PublicKey(arr))
     }
 
-    pub(crate) fn to_dalek(&self) -> Result<VerifyingKey, CryptoError> {
+    pub(crate) fn as_verifying_key(&self) -> Result<VerifyingKey, CryptoError> {
         VerifyingKey::from_bytes(&self.0)
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))
     }
 
     pub fn verify(&self, message: &[u8], signature: &Signature) -> Result<(), CryptoError> {
-        let vk = self.to_dalek()?;
+        let vk = self.as_verifying_key()?;
         let sig = DalekSignature::from_bytes(&signature.0);
         vk.verify(message, &sig)
             .map_err(|_| CryptoError::VerificationFailed)

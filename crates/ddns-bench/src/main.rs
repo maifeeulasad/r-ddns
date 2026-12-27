@@ -218,7 +218,7 @@ fn section_3_scalability() -> Value {
         domain_scaling.push(json!({
             "domain_count":            count,
             "registration_total_ms":   registration_ms,
-            "avg_registration_us":     registration_ms as u128 * 1_000 / to_register.max(1) as u128,
+            "avg_registration_us":     registration_ms * 1_000 / to_register.max(1) as u128,
             "avg_resolution_us":       avg_res_us,
         }));
     }

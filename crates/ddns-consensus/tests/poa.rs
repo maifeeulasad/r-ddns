@@ -3,7 +3,7 @@
 
 use ddns_chain::{Genesis, MemState, SignedTx, Transaction};
 use ddns_consensus::{Blockchain, ConsensusEngine, PoaEngine};
-use ddns_crypto::{Address, KeyPair, Signer};
+use ddns_crypto::{Address, KeyPair};
 
 fn make_chain(admin: &KeyPair) -> Blockchain<MemState, PoaEngine> {
     let g = Genesis::new("r-ddns-test", 0)

@@ -140,8 +140,7 @@ async fn handle_query(
     }
 
     if chain_hit {
-        return resp.to_bytes().map_err(|e| anyhow!("encode: {e}"))
-            .map(|b| b);
+        return resp.to_bytes().map_err(|e| anyhow!("encode: {e}"));
     }
 
     // No chain hits. Fall back to upstream if configured.

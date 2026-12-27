@@ -2,10 +2,10 @@
 // Author: Maifee Ul Asad <maifeeulasad@gmail.com>
 
 use ddns_chain::{
-    registry::RegistryId, DomainRecord, Genesis, MemState, SignedTx, StateMut, StateTransition,
+    registry::RegistryId, DomainRecord, Genesis, MemState, SignedTx, StateTransition,
     StateView, Transaction,
 };
-use ddns_crypto::{Address, KeyPair, Signer};
+use ddns_crypto::{Address, KeyPair};
 
 fn setup() -> (Genesis, KeyPair, KeyPair, MemState) {
     let admin = KeyPair::generate();

@@ -3,7 +3,7 @@
 
 use ddns_chain::{Block, Genesis, Role, SignedTx, Transaction};
 use ddns_chain::registry::RegistryId;
-use ddns_crypto::{Address, KeyPair, Signer};
+use ddns_crypto::{Address, KeyPair};
 
 #[test]
 fn transaction_declares_role() {

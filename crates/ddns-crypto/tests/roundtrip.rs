@@ -1,7 +1,7 @@
 // Integration test: sign/verify round-trip and address derivation.
 // Author: Maifee Ul Asad <maifeeulasad@gmail.com>
 
-use ddns_crypto::{Address, KeyPair, Signer};
+use ddns_crypto::{Address, KeyPair};
 
 #[test]
 fn sign_verify_roundtrip() {
