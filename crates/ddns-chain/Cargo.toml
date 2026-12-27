@@ -1,0 +1,20 @@
+# ddns-chain: block, transaction, and state types for r-ddns.
+# Author: Maifee Ul Asad <maifeeulasad@gmail.com>
+
+[package]
+name = "ddns-chain"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Chain types (Block, Transaction, Role, Genesis) for r-ddns."
+
+[dependencies]
+ddns-crypto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bincode = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }

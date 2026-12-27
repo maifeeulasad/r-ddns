@@ -8,7 +8,7 @@ pub mod signer;
 pub mod error;
 
 pub use error::CryptoError;
-pub use hash::{Hash, Hasher, Sha256Hasher};
+pub use hash::{sha256, Hash, Hasher, Sha256Hasher};
 pub use address::Address;
 pub use keys::{KeyPair, PublicKey, Signature};
 pub use signer::Signer;
