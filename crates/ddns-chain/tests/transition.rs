@@ -103,19 +103,20 @@ fn admin_may_act_on_any_registry() {
     .unwrap();
 
     // Admin can register a domain directly in the owner's registry.
+    // Admin's nonce was bumped by CreateRegistry (now expects 1).
     let admin_reg = SignedTx::sign(
         Transaction::RegisterDomain {
             registry: id,
             domain: "a.example".into(),
             ip: "9.9.9.9".into(),
-            nonce: 0,
+            nonce: 1,
         },
         &admin,
     )
     .unwrap();
     tr.apply(&admin_reg).unwrap();
 
-    // Admin backfill.
+    // Admin backfill — admin's nonce now expects 2.
     let backfill = SignedTx::sign(
         Transaction::BackfillRegistry {
             registry: id,
@@ -123,7 +124,7 @@ fn admin_may_act_on_any_registry() {
                 DomainRecord { domain: "b.example".into(), ip: "8.8.8.8".into() },
                 DomainRecord { domain: "c.example".into(), ip: "7.7.7.7".into() },
             ],
-            nonce: 1,
+            nonce: 2,
         },
         &admin,
     )
@@ -220,6 +221,8 @@ fn malformed_ip_is_rejected() {
         .unwrap(),
     )
     .unwrap();
+    // A failed tx does NOT burn the nonce slot — retry uses the same
+    // nonce. Owner's nonce after the one accepted Register above is 1.
     let bad_upd = SignedTx::sign(
         Transaction::UpdateDomain {
             registry: id,
@@ -236,13 +239,13 @@ fn malformed_ip_is_rejected() {
         Some("1.2.3.4"),
     );
 
-    // IPv6 is accepted.
+    // IPv6 is accepted — same nonce (1), the failed one never advanced.
     let v6 = SignedTx::sign(
         Transaction::UpdateDomain {
             registry: id,
             domain: "example.com".into(),
             new_ip: "2001:db8::1".into(),
-            nonce: 2,
+            nonce: 1,
         },
         &owner,
     )
@@ -251,6 +254,138 @@ fn malformed_ip_is_rejected() {
     assert_eq!(
         st.get_domain(&id, "example.com").unwrap().as_deref(),
         Some("2001:db8::1"),
+    );
+}
+
+#[test]
+fn update_domain_cannot_be_replayed() {
+    // Classic revert-to-old-value attack: owner issues two UpdateDomain
+    // txs; attacker captures the first signed one off the wire and
+    // replays it *after* the second has already landed. Without a
+    // per-signer nonce the chain would happily accept the old signed
+    // bytes and revert the current value.
+    let (g, admin, owner, st) = setup();
+    let owner_addr = Address::from_public_key(&owner.public());
+    let id = RegistryId::new(owner_addr);
+    let tr = StateTransition::new(&st, &g, 1);
+
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::CreateRegistry { owner: owner_addr, nonce: 0 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::RegisterDomain {
+                registry: id,
+                domain: "example.com".into(),
+                ip: "1.1.1.1".into(),
+                nonce: 0,
+            },
+            &owner,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Owner updates to 2.2.2.2 (nonce 1 — their second tx).
+    let first_update = SignedTx::sign(
+        Transaction::UpdateDomain {
+            registry: id,
+            domain: "example.com".into(),
+            new_ip: "2.2.2.2".into(),
+            nonce: 1,
+        },
+        &owner,
+    )
+    .unwrap();
+    tr.apply(&first_update).unwrap();
+    assert_eq!(
+        st.get_domain(&id, "example.com").unwrap().as_deref(),
+        Some("2.2.2.2"),
+    );
+
+    // Owner updates to 3.3.3.3 (nonce 2).
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::UpdateDomain {
+                registry: id,
+                domain: "example.com".into(),
+                new_ip: "3.3.3.3".into(),
+                nonce: 2,
+            },
+            &owner,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st.get_domain(&id, "example.com").unwrap().as_deref(),
+        Some("3.3.3.3"),
+    );
+
+    // Attacker replays first_update. Chain must reject, value unchanged.
+    let err = tr.apply(&first_update).expect_err("replay must be rejected");
+    assert!(
+        matches!(err, ddns_chain::ChainError::BadNonce { .. }),
+        "expected BadNonce, got {err:?}",
+    );
+    assert_eq!(
+        st.get_domain(&id, "example.com").unwrap().as_deref(),
+        Some("3.3.3.3"),
+    );
+}
+
+#[test]
+fn failed_tx_does_not_burn_nonce_slot() {
+    let (g, admin, _owner, st) = setup();
+    let stranger = KeyPair::generate();
+    let tr = StateTransition::new(&st, &g, 1);
+
+    // Stranger's first attempt — unauthorized role — fails without
+    // bumping their nonce.
+    let bad = SignedTx::sign(
+        Transaction::CreateRegistry {
+            owner: Address::from_public_key(&stranger.public()),
+            nonce: 0,
+        },
+        &stranger,
+    )
+    .unwrap();
+    assert!(tr.apply(&bad).is_err());
+
+    // Now admin issues a valid tx for the same owner address, then the
+    // stranger submits a fresh RegisterDomain — still nonce 0, because
+    // the earlier failure did not consume it.
+    let owner_addr = Address::from_public_key(&stranger.public());
+    let id = RegistryId::new(owner_addr);
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::CreateRegistry { owner: owner_addr, nonce: 0 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::RegisterDomain {
+                registry: id,
+                domain: "fresh.example".into(),
+                ip: "1.2.3.4".into(),
+                nonce: 0, // stranger's genuine first-ever tx
+            },
+            &stranger,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st.get_domain(&id, "fresh.example").unwrap().as_deref(),
+        Some("1.2.3.4"),
     );
 }
 

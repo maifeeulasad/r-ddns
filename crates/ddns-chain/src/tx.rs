@@ -96,6 +96,18 @@ impl Transaction {
         }
     }
 
+    /// The per-signer nonce carried by this transaction.
+    pub fn nonce(&self) -> u64 {
+        match self {
+            Transaction::CreateRegistry { nonce, .. }
+            | Transaction::DeleteRegistry { nonce, .. }
+            | Transaction::BackfillRegistry { nonce, .. }
+            | Transaction::RegisterDomain { nonce, .. }
+            | Transaction::UpdateDomain { nonce, .. }
+            | Transaction::UnregisterDomain { nonce, .. } => *nonce,
+        }
+    }
+
     /// Canonical byte serialization used for hashing and signing.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, ChainError> {
         encode(self)

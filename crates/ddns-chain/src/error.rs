@@ -19,6 +19,13 @@ pub enum ChainError {
         actual: crate::role::Role,
     },
 
+    #[error("bad nonce for {signer}: expected {expected}, got {got}")]
+    BadNonce {
+        signer: String,
+        expected: u64,
+        got: u64,
+    },
+
     #[error("invalid tx: {0}")]
     InvalidTx(String),
 

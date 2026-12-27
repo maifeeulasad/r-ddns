@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
-use ddns_crypto::{sha256, Hash};
+use ddns_crypto::{sha256, Address, Hash};
 
 use crate::codec::{decode, encode};
 use crate::error::ChainError;
@@ -23,9 +23,18 @@ pub trait StateView: Send + Sync {
     fn get_domain(&self, id: &RegistryId, domain: &str) -> Result<Option<String>, ChainError>;
     fn list_domains(&self, id: &RegistryId) -> Result<Vec<(String, String)>, ChainError>;
 
+    /// Current expected tx nonce for `addr`. Fresh accounts return 0.
+    fn get_nonce(&self, addr: &Address) -> Result<u64, ChainError>;
+
+    /// Enumerate every stored (non_key bytes, nonce) pair, in canonical
+    /// byte-sorted order. Needed by the staged overlay to compose a
+    /// matching state_root. Addresses whose nonce is still 0 (and thus
+    /// never written) are not included.
+    fn list_all_nonces(&self) -> Result<Vec<(Vec<u8>, u64)>, ChainError>;
+
     /// Deterministic 32-byte commitment to the entire state.
-    /// Implementations hash a canonical byte stream of (registries + domains)
-    /// in sorted order.
+    /// Implementations hash a canonical byte stream of
+    /// (registries + domains + nonces) in sorted order.
     fn state_root(&self) -> Result<Hash, ChainError>;
 }
 
@@ -35,6 +44,7 @@ pub trait StateMut: StateView {
     fn delete_registry(&self, id: &RegistryId) -> Result<(), ChainError>;
     fn put_domain(&self, id: &RegistryId, domain: &str, ip: &str) -> Result<(), ChainError>;
     fn delete_domain(&self, id: &RegistryId, domain: &str) -> Result<(), ChainError>;
+    fn set_nonce(&self, addr: &Address, n: u64) -> Result<(), ChainError>;
 
     /// Flush any pending writes to durable storage. In-memory impls may noop.
     fn commit(&self) -> Result<(), ChainError>;
@@ -74,6 +84,16 @@ pub(crate) fn all_dom_prefix() -> &'static [u8] {
     b"dom:"
 }
 
+pub(crate) fn non_key(addr: &Address) -> Vec<u8> {
+    let mut k = b"non:".to_vec();
+    k.extend_from_slice(addr.0.as_ref());
+    k
+}
+
+pub(crate) fn non_prefix() -> &'static [u8] {
+    b"non:"
+}
+
 // ============================================================================
 // In-memory implementation (for tests and lightweight nodes).
 // ============================================================================
@@ -82,6 +102,7 @@ pub(crate) fn all_dom_prefix() -> &'static [u8] {
 struct MemInner {
     registries: BTreeMap<Vec<u8>, Vec<u8>>, // reg_key -> bincode(RegistryRecord)
     domains: BTreeMap<Vec<u8>, String>,     // dom_key -> ip
+    nonces: BTreeMap<Vec<u8>, u64>,         // non_key -> next expected nonce
 }
 
 pub struct MemState {
@@ -139,6 +160,16 @@ impl StateView for MemState {
         Ok(out)
     }
 
+    fn get_nonce(&self, addr: &Address) -> Result<u64, ChainError> {
+        let g = self.inner.read().map_err(|e| ChainError::State(e.to_string()))?;
+        Ok(g.nonces.get(&non_key(addr)).copied().unwrap_or(0))
+    }
+
+    fn list_all_nonces(&self) -> Result<Vec<(Vec<u8>, u64)>, ChainError> {
+        let g = self.inner.read().map_err(|e| ChainError::State(e.to_string()))?;
+        Ok(g.nonces.iter().map(|(k, v)| (k.clone(), *v)).collect())
+    }
+
     fn state_root(&self) -> Result<Hash, ChainError> {
         let g = self.inner.read().map_err(|e| ChainError::State(e.to_string()))?;
         let mut buf = Vec::with_capacity(4096);
@@ -150,6 +181,10 @@ impl StateView for MemState {
         for (k, v) in g.domains.iter() {
             buf.extend_from_slice(k);
             buf.extend_from_slice(v.as_bytes());
+        }
+        for (k, v) in g.nonces.iter() {
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(&v.to_be_bytes());
         }
         Ok(sha256(&buf))
     }
@@ -188,6 +223,12 @@ impl StateMut for MemState {
     fn delete_domain(&self, id: &RegistryId, domain: &str) -> Result<(), ChainError> {
         let mut g = self.inner.write().map_err(|e| ChainError::State(e.to_string()))?;
         g.domains.remove(&dom_key(id, domain));
+        Ok(())
+    }
+
+    fn set_nonce(&self, addr: &Address, n: u64) -> Result<(), ChainError> {
+        let mut g = self.inner.write().map_err(|e| ChainError::State(e.to_string()))?;
+        g.nonces.insert(non_key(addr), n);
         Ok(())
     }
 
@@ -269,6 +310,35 @@ impl StateView for SledState {
         Ok(out)
     }
 
+    fn get_nonce(&self, addr: &Address) -> Result<u64, ChainError> {
+        match self
+            .db
+            .get(non_key(addr))
+            .map_err(|e| ChainError::State(e.to_string()))?
+        {
+            Some(v) => {
+                let bytes: [u8; 8] = v
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| ChainError::State("nonce value must be 8 bytes".into()))?;
+                Ok(u64::from_be_bytes(bytes))
+            }
+            None => Ok(0),
+        }
+    }
+
+    fn list_all_nonces(&self) -> Result<Vec<(Vec<u8>, u64)>, ChainError> {
+        let mut out = Vec::new();
+        for (k, v) in self.scan_prefix(non_prefix())? {
+            let bytes: [u8; 8] = v
+                .as_ref()
+                .try_into()
+                .map_err(|_| ChainError::State("nonce value must be 8 bytes".into()))?;
+            out.push((k, u64::from_be_bytes(bytes)));
+        }
+        Ok(out)
+    }
+
     fn state_root(&self) -> Result<Hash, ChainError> {
         let mut buf = Vec::with_capacity(4096);
         for (k, v) in self.scan_prefix(reg_prefix())? {
@@ -276,6 +346,10 @@ impl StateView for SledState {
             buf.extend_from_slice(&v);
         }
         for (k, v) in self.scan_prefix(all_dom_prefix())? {
+            buf.extend_from_slice(&k);
+            buf.extend_from_slice(&v);
+        }
+        for (k, v) in self.scan_prefix(non_prefix())? {
             buf.extend_from_slice(&k);
             buf.extend_from_slice(&v);
         }
@@ -317,6 +391,14 @@ impl StateMut for SledState {
         let _g = self.write_lock.lock().map_err(|e| ChainError::State(e.to_string()))?;
         self.db
             .remove(dom_key(id, domain))
+            .map_err(|e| ChainError::State(e.to_string()))?;
+        Ok(())
+    }
+
+    fn set_nonce(&self, addr: &Address, n: u64) -> Result<(), ChainError> {
+        let _g = self.write_lock.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        self.db
+            .insert(non_key(addr), &n.to_be_bytes())
             .map_err(|e| ChainError::State(e.to_string()))?;
         Ok(())
     }

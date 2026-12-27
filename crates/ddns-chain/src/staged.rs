@@ -16,13 +16,13 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use ddns_crypto::{sha256, Hash};
+use ddns_crypto::{sha256, Address, Hash};
 
 use crate::codec::{decode, encode};
 use crate::error::ChainError;
 use crate::registry::{RegistryId, RegistryRecord};
 use crate::state::{
-    all_dom_prefix, dom_key, dom_prefix_for, reg_key, reg_prefix, StateMut, StateView,
+    all_dom_prefix, dom_key, dom_prefix_for, non_key, reg_key, reg_prefix, StateMut, StateView,
 };
 
 #[derive(Clone)]
@@ -33,10 +33,11 @@ enum Op<T> {
 
 #[derive(Default)]
 struct Overlay {
-    // Keyed on the same reg_key/dom_key byte layout that SledState and
-    // MemState use, so a BTreeMap scan yields canonical order.
+    // Keyed on the same reg_key/dom_key/non_key byte layout that SledState
+    // and MemState use, so a BTreeMap scan yields canonical order.
     registries: BTreeMap<Vec<u8>, Op<Vec<u8>>>, // Op<bincode(RegistryRecord)>
     domains: BTreeMap<Vec<u8>, Op<String>>,
+    nonces: BTreeMap<Vec<u8>, u64>, // puts only; nonces are never deleted
 }
 
 pub struct StagedState<'a, B: StateView + ?Sized> {
@@ -102,6 +103,13 @@ impl<'a, B: StateView + ?Sized> StagedState<'a, B> {
             }
         }
 
+        for (k, n) in o.nonces {
+            debug_assert!(k.len() == 4 + 20 && k.starts_with(b"non:"));
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes.copy_from_slice(&k[4..4 + 20]);
+            target.set_nonce(&ddns_crypto::Address(addr_bytes), n)?;
+        }
+
         target.commit()
     }
 
@@ -127,6 +135,35 @@ impl<'a, B: StateView + ?Sized> StagedState<'a, B> {
         drop(o);
         for (k, v) in &base_bytes {
             f(k, v);
+        }
+        Ok(())
+    }
+
+    fn each_nonce<F: FnMut(&[u8], u64)>(&self, mut f: F) -> Result<(), ChainError> {
+        // Materialize base nonces first. Base implementations don't expose
+        // an "iterate all nonces" method on StateView, so we rely on the
+        // fact that every address with a non-zero nonce must have been
+        // written here or by the overlay in a prior block. Walk the
+        // overlay touches first; their base values we re-read via
+        // get_nonce to keep identical ordering.
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        // For keys the overlay touches, the overlay value is final.
+        let mut merged: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for (k, n) in &o.nonces {
+            merged.insert(k.clone(), *n);
+        }
+        drop(o);
+        // Union with base: every signer that has ever acted will have
+        // state_root roll in the base's non: entries via the SledState /
+        // MemState state_root — so it's enough that each concrete base
+        // includes them in its own state_root. Here we need the SAME
+        // byte stream as the post-commit base. Pull in base entries from
+        // list_all_nonces (added below).
+        for (k, n) in self.base.list_all_nonces()? {
+            merged.entry(k).or_insert(n);
+        }
+        for (k, n) in &merged {
+            f(k, *n);
         }
         Ok(())
     }
@@ -238,6 +275,29 @@ impl<'a, B: StateView + ?Sized> StateView for StagedState<'a, B> {
             .collect())
     }
 
+    fn get_nonce(&self, addr: &Address) -> Result<u64, ChainError> {
+        let k = non_key(addr);
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        if let Some(n) = o.nonces.get(&k) {
+            return Ok(*n);
+        }
+        drop(o);
+        self.base.get_nonce(addr)
+    }
+
+    fn list_all_nonces(&self) -> Result<Vec<(Vec<u8>, u64)>, ChainError> {
+        let mut merged: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for (k, v) in self.base.list_all_nonces()? {
+            merged.insert(k, v);
+        }
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        for (k, n) in &o.nonces {
+            merged.insert(k.clone(), *n);
+        }
+        drop(o);
+        Ok(merged.into_iter().collect())
+    }
+
     fn state_root(&self) -> Result<Hash, ChainError> {
         let mut buf = Vec::with_capacity(4096);
         self.each_registry(|k, v| {
@@ -247,6 +307,10 @@ impl<'a, B: StateView + ?Sized> StateView for StagedState<'a, B> {
         self.each_domain(|k, v| {
             buf.extend_from_slice(k);
             buf.extend_from_slice(v);
+        })?;
+        self.each_nonce(|k, n| {
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(&n.to_be_bytes());
         })?;
         Ok(sha256(&buf))
     }
@@ -283,6 +347,12 @@ impl<'a, B: StateView + ?Sized> StateMut for StagedState<'a, B> {
     fn delete_domain(&self, id: &RegistryId, domain: &str) -> Result<(), ChainError> {
         let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
         o.domains.insert(dom_key(id, domain), Op::Delete);
+        Ok(())
+    }
+
+    fn set_nonce(&self, addr: &Address, n: u64) -> Result<(), ChainError> {
+        let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        o.nonces.insert(non_key(addr), n);
         Ok(())
     }
 

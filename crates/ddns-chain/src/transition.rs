@@ -39,7 +39,22 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
         // (1) Signature.
         stx.verify_signature()?;
 
-        // (2) & (3) Dispatch by variant.
+        // (2) Replay protection: the signer's next expected nonce must
+        //     match the tx's. Nonce only advances on a successful apply,
+        //     so a failed tx does NOT burn the slot — the signer can
+        //     retry with the same nonce.
+        let signer_addr = stx.signer_address();
+        let expected = self.state.get_nonce(&signer_addr)?;
+        let got = stx.tx.nonce();
+        if got != expected {
+            return Err(ChainError::BadNonce {
+                signer: signer_addr.to_hex(),
+                expected,
+                got,
+            });
+        }
+
+        // (3) & (4) Dispatch by variant.
         match &stx.tx {
             Transaction::CreateRegistry { owner, .. } => self.apply_create_registry(stx, owner),
             Transaction::DeleteRegistry { registry, .. } => {
@@ -57,7 +72,12 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
             Transaction::UnregisterDomain { registry, domain, .. } => {
                 self.apply_unregister_domain(stx, registry, domain)
             }
-        }
+        }?;
+
+        // (5) Commit the nonce bump last: if any op above failed, the
+        //     signer's slot is still live.
+        self.state.set_nonce(&signer_addr, expected + 1)?;
+        Ok(())
     }
 
     // ---------- admin-only ---------------------------------------------------
