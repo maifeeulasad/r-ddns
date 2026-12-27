@@ -34,10 +34,29 @@ pub struct Blockchain<S: StateMut, E: ConsensusEngine> {
 
 impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
     /// Create a fresh blockchain whose head is the genesis hash at height 0.
+    ///
+    /// Idempotently seeds the state admin set from `genesis.admins`: every
+    /// genesis admin becomes an entry in state.admins so admin membership
+    /// is always answered by the state layer, which can evolve via
+    /// AddAdmin / RemoveAdmin txs. If this is a restart over a sled dir
+    /// where some genesis admin has been rotated out, that removal is
+    /// preserved — we only `put_admin` for keys the state doesn't already
+    /// know about.
     pub fn new(genesis: Genesis, state: S, engine: E) -> Result<Self, ConsensusError> {
+        let head_hash = genesis.hash()?;
+        // Seed admins. On a fresh db this persists every genesis admin;
+        // on a restart it is a no-op for ones already present and does
+        // not restore rotated-out identities (list_admins is authoritative
+        // once initialized).
+        if state.list_admins()?.is_empty() {
+            for pk in &genesis.admins {
+                state.put_admin(pk)?;
+            }
+            state.commit()?;
+        }
         let head = Head {
             height: 0,
-            hash: genesis.hash()?,
+            hash: head_hash,
             timestamp_ms: genesis.timestamp_ms,
         };
         Ok(Blockchain {

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
-use ddns_crypto::{sha256, Address, Hash};
+use ddns_crypto::{sha256, Address, Hash, PublicKey};
 
 use crate::codec::{decode, encode};
 use crate::error::ChainError;
@@ -32,9 +32,16 @@ pub trait StateView: Send + Sync {
     /// never written) are not included.
     fn list_all_nonces(&self) -> Result<Vec<(Vec<u8>, u64)>, ChainError>;
 
+    /// True iff `addr` is currently an admin.
+    fn is_admin(&self, addr: &Address) -> Result<bool, ChainError>;
+
+    /// Every (address, public key) pair currently in the admin set.
+    /// Canonical byte-sorted order.
+    fn list_admins(&self) -> Result<Vec<(Address, PublicKey)>, ChainError>;
+
     /// Deterministic 32-byte commitment to the entire state.
     /// Implementations hash a canonical byte stream of
-    /// (registries + domains + nonces) in sorted order.
+    /// (registries + domains + nonces + admins) in sorted order.
     fn state_root(&self) -> Result<Hash, ChainError>;
 }
 
@@ -45,6 +52,8 @@ pub trait StateMut: StateView {
     fn put_domain(&self, id: &RegistryId, domain: &str, ip: &str) -> Result<(), ChainError>;
     fn delete_domain(&self, id: &RegistryId, domain: &str) -> Result<(), ChainError>;
     fn set_nonce(&self, addr: &Address, n: u64) -> Result<(), ChainError>;
+    fn put_admin(&self, pk: &PublicKey) -> Result<(), ChainError>;
+    fn delete_admin(&self, addr: &Address) -> Result<(), ChainError>;
 
     /// Flush any pending writes to durable storage. In-memory impls may noop.
     fn commit(&self) -> Result<(), ChainError>;
@@ -94,6 +103,16 @@ pub(crate) fn non_prefix() -> &'static [u8] {
     b"non:"
 }
 
+pub(crate) fn adm_key(addr: &Address) -> Vec<u8> {
+    let mut k = b"adm:".to_vec();
+    k.extend_from_slice(addr.0.as_ref());
+    k
+}
+
+pub(crate) fn adm_prefix() -> &'static [u8] {
+    b"adm:"
+}
+
 // ============================================================================
 // In-memory implementation (for tests and lightweight nodes).
 // ============================================================================
@@ -103,6 +122,7 @@ struct MemInner {
     registries: BTreeMap<Vec<u8>, Vec<u8>>, // reg_key -> bincode(RegistryRecord)
     domains: BTreeMap<Vec<u8>, String>,     // dom_key -> ip
     nonces: BTreeMap<Vec<u8>, u64>,         // non_key -> next expected nonce
+    admins: BTreeMap<Vec<u8>, Vec<u8>>,     // adm_key -> bincode(PublicKey)
 }
 
 pub struct MemState {
@@ -170,6 +190,23 @@ impl StateView for MemState {
         Ok(g.nonces.iter().map(|(k, v)| (k.clone(), *v)).collect())
     }
 
+    fn is_admin(&self, addr: &Address) -> Result<bool, ChainError> {
+        let g = self.inner.read().map_err(|e| ChainError::State(e.to_string()))?;
+        Ok(g.admins.contains_key(&adm_key(addr)))
+    }
+
+    fn list_admins(&self) -> Result<Vec<(Address, PublicKey)>, ChainError> {
+        let g = self.inner.read().map_err(|e| ChainError::State(e.to_string()))?;
+        let mut out = Vec::with_capacity(g.admins.len());
+        for (k, v) in g.admins.iter() {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes.copy_from_slice(&k[4..4 + 20]);
+            let pk: PublicKey = decode(v)?;
+            out.push((Address(addr_bytes), pk));
+        }
+        Ok(out)
+    }
+
     fn state_root(&self) -> Result<Hash, ChainError> {
         let g = self.inner.read().map_err(|e| ChainError::State(e.to_string()))?;
         let mut buf = Vec::with_capacity(4096);
@@ -185,6 +222,10 @@ impl StateView for MemState {
         for (k, v) in g.nonces.iter() {
             buf.extend_from_slice(k);
             buf.extend_from_slice(&v.to_be_bytes());
+        }
+        for (k, v) in g.admins.iter() {
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(v);
         }
         Ok(sha256(&buf))
     }
@@ -229,6 +270,19 @@ impl StateMut for MemState {
     fn set_nonce(&self, addr: &Address, n: u64) -> Result<(), ChainError> {
         let mut g = self.inner.write().map_err(|e| ChainError::State(e.to_string()))?;
         g.nonces.insert(non_key(addr), n);
+        Ok(())
+    }
+
+    fn put_admin(&self, pk: &PublicKey) -> Result<(), ChainError> {
+        let addr = Address::from_public_key(pk);
+        let mut g = self.inner.write().map_err(|e| ChainError::State(e.to_string()))?;
+        g.admins.insert(adm_key(&addr), encode(pk)?);
+        Ok(())
+    }
+
+    fn delete_admin(&self, addr: &Address) -> Result<(), ChainError> {
+        let mut g = self.inner.write().map_err(|e| ChainError::State(e.to_string()))?;
+        g.admins.remove(&adm_key(addr));
         Ok(())
     }
 
@@ -339,6 +393,23 @@ impl StateView for SledState {
         Ok(out)
     }
 
+    fn is_admin(&self, addr: &Address) -> Result<bool, ChainError> {
+        self.db
+            .contains_key(adm_key(addr))
+            .map_err(|e| ChainError::State(e.to_string()))
+    }
+
+    fn list_admins(&self) -> Result<Vec<(Address, PublicKey)>, ChainError> {
+        let mut out = Vec::new();
+        for (k, v) in self.scan_prefix(adm_prefix())? {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes.copy_from_slice(&k[4..4 + 20]);
+            let pk: PublicKey = decode(&v)?;
+            out.push((Address(addr_bytes), pk));
+        }
+        Ok(out)
+    }
+
     fn state_root(&self) -> Result<Hash, ChainError> {
         let mut buf = Vec::with_capacity(4096);
         for (k, v) in self.scan_prefix(reg_prefix())? {
@@ -350,6 +421,10 @@ impl StateView for SledState {
             buf.extend_from_slice(&v);
         }
         for (k, v) in self.scan_prefix(non_prefix())? {
+            buf.extend_from_slice(&k);
+            buf.extend_from_slice(&v);
+        }
+        for (k, v) in self.scan_prefix(adm_prefix())? {
             buf.extend_from_slice(&k);
             buf.extend_from_slice(&v);
         }
@@ -399,6 +474,23 @@ impl StateMut for SledState {
         let _g = self.write_lock.lock().map_err(|e| ChainError::State(e.to_string()))?;
         self.db
             .insert(non_key(addr), &n.to_be_bytes())
+            .map_err(|e| ChainError::State(e.to_string()))?;
+        Ok(())
+    }
+
+    fn put_admin(&self, pk: &PublicKey) -> Result<(), ChainError> {
+        let addr = Address::from_public_key(pk);
+        let _g = self.write_lock.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        self.db
+            .insert(adm_key(&addr), encode(pk)?)
+            .map_err(|e| ChainError::State(e.to_string()))?;
+        Ok(())
+    }
+
+    fn delete_admin(&self, addr: &Address) -> Result<(), ChainError> {
+        let _g = self.write_lock.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        self.db
+            .remove(adm_key(addr))
             .map_err(|e| ChainError::State(e.to_string()))?;
         Ok(())
     }

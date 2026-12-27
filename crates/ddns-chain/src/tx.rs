@@ -65,6 +65,20 @@ pub enum Transaction {
         domain: String,
         nonce: u64,
     },
+
+    /// Admin-only: add `new_admin` to the chain's admin set.
+    /// Idempotent — adding an already-present admin succeeds as a no-op.
+    AddAdmin {
+        new_admin: PublicKey,
+        nonce: u64,
+    },
+
+    /// Admin-only: remove an admin from the chain's admin set.
+    /// Refuses if removal would leave zero admins.
+    RemoveAdmin {
+        admin: PublicKey,
+        nonce: u64,
+    },
 }
 
 impl Transaction {
@@ -77,6 +91,8 @@ impl Transaction {
             Transaction::RegisterDomain { .. }   => "RegisterDomain",
             Transaction::UpdateDomain { .. }     => "UpdateDomain",
             Transaction::UnregisterDomain { .. } => "UnregisterDomain",
+            Transaction::AddAdmin { .. }         => "AddAdmin",
+            Transaction::RemoveAdmin { .. }      => "RemoveAdmin",
         }
     }
 
@@ -88,7 +104,9 @@ impl Transaction {
         match self {
             Transaction::CreateRegistry { .. }
             | Transaction::DeleteRegistry { .. }
-            | Transaction::BackfillRegistry { .. } => Role::Admin,
+            | Transaction::BackfillRegistry { .. }
+            | Transaction::AddAdmin { .. }
+            | Transaction::RemoveAdmin { .. } => Role::Admin,
 
             Transaction::RegisterDomain { .. }
             | Transaction::UpdateDomain { .. }
@@ -104,7 +122,9 @@ impl Transaction {
             | Transaction::BackfillRegistry { nonce, .. }
             | Transaction::RegisterDomain { nonce, .. }
             | Transaction::UpdateDomain { nonce, .. }
-            | Transaction::UnregisterDomain { nonce, .. } => *nonce,
+            | Transaction::UnregisterDomain { nonce, .. }
+            | Transaction::AddAdmin { nonce, .. }
+            | Transaction::RemoveAdmin { nonce, .. } => *nonce,
         }
     }
 

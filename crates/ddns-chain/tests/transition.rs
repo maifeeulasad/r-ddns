@@ -2,7 +2,7 @@
 // Author: Maifee Ul Asad <maifeeulasad@gmail.com>
 
 use ddns_chain::{
-    registry::RegistryId, DomainRecord, Genesis, MemState, SignedTx, StateTransition,
+    registry::RegistryId, DomainRecord, Genesis, MemState, SignedTx, StateMut, StateTransition,
     StateView, Transaction,
 };
 use ddns_crypto::{Address, KeyPair};
@@ -11,7 +11,11 @@ fn setup() -> (Genesis, KeyPair, KeyPair, MemState) {
     let admin = KeyPair::generate();
     let owner = KeyPair::generate();
     let g = Genesis::new("r-ddns-test", 0).with_admin(admin.public());
-    (g, admin, owner, MemState::new())
+    let st = MemState::new();
+    // Mirror the seeding Blockchain::new does in production: genesis
+    // admins land in state so admin auth is state-backed.
+    st.put_admin(&admin.public()).unwrap();
+    (g, admin, owner, st)
 }
 
 #[test]
@@ -387,6 +391,76 @@ fn failed_tx_does_not_burn_nonce_slot() {
         st.get_domain(&id, "fresh.example").unwrap().as_deref(),
         Some("1.2.3.4"),
     );
+}
+
+#[test]
+fn admin_rotation_add_and_remove() {
+    let (g, admin, _owner, st) = setup();
+    let tr = StateTransition::new(&st, &g, 1);
+
+    // Admin A adds admin B.
+    let new_admin = KeyPair::generate();
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::AddAdmin { new_admin: new_admin.public(), nonce: 0 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(st
+        .is_admin(&Address::from_public_key(&new_admin.public()))
+        .unwrap());
+
+    // B can now act as admin — create a registry.
+    let owner2 = KeyPair::generate();
+    let owner2_addr = Address::from_public_key(&owner2.public());
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::CreateRegistry { owner: owner2_addr, nonce: 0 },
+            &new_admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Admin A removes themselves. OK because B remains.
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::RemoveAdmin { admin: admin.public(), nonce: 1 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!st.is_admin(&Address::from_public_key(&admin.public())).unwrap());
+
+    // A can no longer act as admin.
+    let imposter_try = SignedTx::sign(
+        Transaction::CreateRegistry {
+            owner: Address::from_public_key(&KeyPair::generate().public()),
+            nonce: 2,
+        },
+        &admin,
+    )
+    .unwrap();
+    assert!(tr.apply(&imposter_try).is_err());
+}
+
+#[test]
+fn cannot_remove_the_last_admin() {
+    let (g, admin, _owner, st) = setup();
+    let tr = StateTransition::new(&st, &g, 1);
+
+    let suicide = SignedTx::sign(
+        Transaction::RemoveAdmin { admin: admin.public(), nonce: 0 },
+        &admin,
+    )
+    .unwrap();
+    let err = tr.apply(&suicide).expect_err("removing last admin must fail");
+    let _ = err;
+    // Admin still present.
+    assert!(st.is_admin(&Address::from_public_key(&admin.public())).unwrap());
 }
 
 #[test]

@@ -16,13 +16,14 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use ddns_crypto::{sha256, Address, Hash};
+use ddns_crypto::{sha256, Address, Hash, PublicKey};
 
 use crate::codec::{decode, encode};
 use crate::error::ChainError;
 use crate::registry::{RegistryId, RegistryRecord};
 use crate::state::{
-    all_dom_prefix, dom_key, dom_prefix_for, non_key, reg_key, reg_prefix, StateMut, StateView,
+    adm_key, all_dom_prefix, dom_key, dom_prefix_for, non_key, reg_key, reg_prefix, StateMut,
+    StateView,
 };
 
 #[derive(Clone)]
@@ -33,11 +34,12 @@ enum Op<T> {
 
 #[derive(Default)]
 struct Overlay {
-    // Keyed on the same reg_key/dom_key/non_key byte layout that SledState
-    // and MemState use, so a BTreeMap scan yields canonical order.
+    // Keyed on the same reg_key/dom_key/non_key/adm_key byte layout that
+    // SledState and MemState use, so a BTreeMap scan yields canonical order.
     registries: BTreeMap<Vec<u8>, Op<Vec<u8>>>, // Op<bincode(RegistryRecord)>
     domains: BTreeMap<Vec<u8>, Op<String>>,
     nonces: BTreeMap<Vec<u8>, u64>, // puts only; nonces are never deleted
+    admins: BTreeMap<Vec<u8>, Op<Vec<u8>>>, // Op<bincode(PublicKey)>
 }
 
 pub struct StagedState<'a, B: StateView + ?Sized> {
@@ -110,6 +112,20 @@ impl<'a, B: StateView + ?Sized> StagedState<'a, B> {
             target.set_nonce(&ddns_crypto::Address(addr_bytes), n)?;
         }
 
+        for (k, op) in o.admins {
+            debug_assert!(k.len() == 4 + 20 && k.starts_with(b"adm:"));
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes.copy_from_slice(&k[4..4 + 20]);
+            let addr = ddns_crypto::Address(addr_bytes);
+            match op {
+                Op::Put(bytes) => {
+                    let pk: PublicKey = decode(&bytes)?;
+                    target.put_admin(&pk)?;
+                }
+                Op::Delete => target.delete_admin(&addr)?,
+            }
+        }
+
         target.commit()
     }
 
@@ -135,6 +151,31 @@ impl<'a, B: StateView + ?Sized> StagedState<'a, B> {
         drop(o);
         for (k, v) in &base_bytes {
             f(k, v);
+        }
+        Ok(())
+    }
+
+    fn each_admin<F: FnMut(&[u8], &[u8])>(&self, mut f: F) -> Result<(), ChainError> {
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for (addr, pk) in self.base.list_admins()? {
+            merged.insert(adm_key(&addr), Some(encode(&pk)?));
+        }
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        for (k, op) in &o.admins {
+            match op {
+                Op::Put(bytes) => {
+                    merged.insert(k.clone(), Some(bytes.clone()));
+                }
+                Op::Delete => {
+                    merged.insert(k.clone(), None);
+                }
+            }
+        }
+        drop(o);
+        for (k, v) in &merged {
+            if let Some(b) = v {
+                f(k, b);
+            }
         }
         Ok(())
     }
@@ -298,6 +339,44 @@ impl<'a, B: StateView + ?Sized> StateView for StagedState<'a, B> {
         Ok(merged.into_iter().collect())
     }
 
+    fn is_admin(&self, addr: &Address) -> Result<bool, ChainError> {
+        let k = adm_key(addr);
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        if let Some(op) = o.admins.get(&k) {
+            return Ok(matches!(op, Op::Put(_)));
+        }
+        drop(o);
+        self.base.is_admin(addr)
+    }
+
+    fn list_admins(&self) -> Result<Vec<(Address, PublicKey)>, ChainError> {
+        let mut map: BTreeMap<Vec<u8>, Option<PublicKey>> = BTreeMap::new();
+        for (addr, pk) in self.base.list_admins()? {
+            map.insert(adm_key(&addr), Some(pk));
+        }
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        for (k, op) in &o.admins {
+            match op {
+                Op::Put(bytes) => {
+                    map.insert(k.clone(), Some(decode(bytes)?));
+                }
+                Op::Delete => {
+                    map.insert(k.clone(), None);
+                }
+            }
+        }
+        drop(o);
+        let mut out = Vec::new();
+        for (k, v) in map {
+            if let Some(pk) = v {
+                let mut addr_bytes = [0u8; 20];
+                addr_bytes.copy_from_slice(&k[4..4 + 20]);
+                out.push((Address(addr_bytes), pk));
+            }
+        }
+        Ok(out)
+    }
+
     fn state_root(&self) -> Result<Hash, ChainError> {
         let mut buf = Vec::with_capacity(4096);
         self.each_registry(|k, v| {
@@ -311,6 +390,10 @@ impl<'a, B: StateView + ?Sized> StateView for StagedState<'a, B> {
         self.each_nonce(|k, n| {
             buf.extend_from_slice(k);
             buf.extend_from_slice(&n.to_be_bytes());
+        })?;
+        self.each_admin(|k, v| {
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(v);
         })?;
         Ok(sha256(&buf))
     }
@@ -353,6 +436,19 @@ impl<'a, B: StateView + ?Sized> StateMut for StagedState<'a, B> {
     fn set_nonce(&self, addr: &Address, n: u64) -> Result<(), ChainError> {
         let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
         o.nonces.insert(non_key(addr), n);
+        Ok(())
+    }
+
+    fn put_admin(&self, pk: &PublicKey) -> Result<(), ChainError> {
+        let addr = Address::from_public_key(pk);
+        let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        o.admins.insert(adm_key(&addr), Op::Put(encode(pk)?));
+        Ok(())
+    }
+
+    fn delete_admin(&self, addr: &Address) -> Result<(), ChainError> {
+        let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        o.admins.insert(adm_key(addr), Op::Delete);
         Ok(())
     }
 

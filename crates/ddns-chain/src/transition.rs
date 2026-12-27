@@ -12,7 +12,7 @@
 // Keeping all of this here (rather than scattered across the node) makes
 // the trust model auditable in one file.
 
-use ddns_crypto::Address;
+use ddns_crypto::{Address, PublicKey};
 
 use crate::error::ChainError;
 use crate::genesis::Genesis;
@@ -72,6 +72,8 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
             Transaction::UnregisterDomain { registry, domain, .. } => {
                 self.apply_unregister_domain(stx, registry, domain)
             }
+            Transaction::AddAdmin { new_admin, .. } => self.apply_add_admin(stx, new_admin),
+            Transaction::RemoveAdmin { admin, .. } => self.apply_remove_admin(stx, admin),
         }?;
 
         // (5) Commit the nonce bump last: if any op above failed, the
@@ -82,16 +84,47 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
 
     // ---------- admin-only ---------------------------------------------------
 
+    /// Admin set lives in state (seeded from Genesis.admins by
+    /// `Blockchain::new`). Genesis is never consulted here for
+    /// authorization — rotation would otherwise be a lie.
+    fn signer_is_admin(&self, stx: &SignedTx) -> Result<bool, ChainError> {
+        self.state.is_admin(&stx.signer_address())
+    }
+
     fn require_admin(&self, stx: &SignedTx, op: &'static str) -> Result<(), ChainError> {
-        let role = self.genesis.role_of(&stx.signer);
-        if !role.satisfies(Role::Admin) {
-            return Err(ChainError::Unauthorized {
+        if self.signer_is_admin(stx)? {
+            Ok(())
+        } else {
+            Err(ChainError::Unauthorized {
                 op,
                 required: Role::Admin,
-                actual: role,
-            });
+                actual: Role::Peer,
+            })
         }
-        Ok(())
+    }
+
+    fn apply_add_admin(&self, stx: &SignedTx, new_admin: &PublicKey) -> Result<(), ChainError> {
+        self.require_admin(stx, "AddAdmin")?;
+        self.state.put_admin(new_admin)
+    }
+
+    fn apply_remove_admin(&self, stx: &SignedTx, target: &PublicKey) -> Result<(), ChainError> {
+        self.require_admin(stx, "RemoveAdmin")?;
+        let addr = Address::from_public_key(target);
+        if !self.state.is_admin(&addr)? {
+            return Err(ChainError::InvalidTx(format!(
+                "cannot remove {addr}: not currently an admin"
+            )));
+        }
+        // Refuse to empty the admin set — a locked-out chain is useless.
+        // The check runs against the post-removal count.
+        let current = self.state.list_admins()?.len();
+        if current <= 1 {
+            return Err(ChainError::InvalidTx(
+                "refusing to remove the last admin (would permanently lock the chain)".into(),
+            ));
+        }
+        self.state.delete_admin(&addr)
     }
 
     fn apply_create_registry(&self, stx: &SignedTx, owner: &Address) -> Result<(), ChainError> {
@@ -166,8 +199,8 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
         registry: &RegistryId,
         op: &'static str,
     ) -> Result<(), ChainError> {
-        // Admins may also act on any registry.
-        if self.genesis.is_admin(&stx.signer) {
+        // Admins may act on any registry — resolved via state, not genesis.
+        if self.signer_is_admin(stx)? {
             return Ok(());
         }
         // Owner is identified by the address bound to the registry at creation.
@@ -182,7 +215,7 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
             Err(ChainError::Unauthorized {
                 op,
                 required: Role::RegistryOwner,
-                actual: self.genesis.role_of(&stx.signer),
+                actual: Role::Peer,
             })
         }
     }
