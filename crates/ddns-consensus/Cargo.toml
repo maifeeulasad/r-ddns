@@ -1,0 +1,22 @@
+# ddns-consensus: PoA consensus engine for r-ddns.
+# Author: Maifee Ul Asad <maifeeulasad@gmail.com>
+
+[package]
+name = "ddns-consensus"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PoA (Proof-of-Authority) consensus engine for r-ddns."
+
+[dependencies]
+ddns-crypto = { workspace = true }
+ddns-chain  = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

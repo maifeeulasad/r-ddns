@@ -194,6 +194,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ddns-consensus"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ddns-chain",
+ "ddns-crypto",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "ddns-crypto"
 version = "0.1.0"
 dependencies = [
