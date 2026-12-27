@@ -54,8 +54,12 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
             });
         }
 
-        // (3) & (4) Dispatch by variant.
-        match &stx.tx {
+        // (3) & (4) Dispatch by inner-variant of the envelope. A future
+        //     envelope version is intentionally not handled here — a
+        //     node that cannot interpret it simply fails this match
+        //     and the block is rejected (safe-by-default).
+        let inner = stx.tx.as_inner();
+        match inner {
             Transaction::CreateRegistry { owner, .. } => self.apply_create_registry(stx, owner),
             Transaction::DeleteRegistry { registry, .. } => {
                 self.apply_delete_registry(stx, registry)

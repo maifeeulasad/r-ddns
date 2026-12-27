@@ -139,21 +139,90 @@ impl Transaction {
     }
 }
 
+// =============================================================================
+// Schema envelope
+//
+// `Transaction` is a bincode-encoded Rust enum: variant ORDER is the wire
+// format. Appending a new variant is safe, but inserting one in the middle
+// — or splitting one — invalidates every signed byte in history.
+//
+// `TransactionEnvelope` protects against that. The envelope itself is the
+// bincode-encoded enum we sign over. v1 pins today's `Transaction` enum;
+// a future schema (new field layouts, replacement types, migration txs
+// that never existed in v1) lands as `V2(...)` without touching v1's
+// bincode tag. A node that decodes an envelope it doesn't know how to
+// interpret can refuse cleanly instead of silently mis-parsing.
+// =============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransactionEnvelope {
+    /// Schema v1: everything shipped with 0.1. New variants added to
+    /// `Transaction` here still fall under V1 — only an incompatible
+    /// shape change (e.g. renaming a field, re-typing a nonce) forces
+    /// a V2.
+    V1(Transaction),
+}
+
+impl TransactionEnvelope {
+    pub fn as_inner(&self) -> &Transaction {
+        match self {
+            TransactionEnvelope::V1(t) => t,
+        }
+    }
+
+    pub fn op_name(&self) -> &'static str {
+        self.as_inner().op_name()
+    }
+
+    pub fn required_role(&self) -> Role {
+        self.as_inner().required_role()
+    }
+
+    pub fn nonce(&self) -> u64 {
+        self.as_inner().nonce()
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, ChainError> {
+        encode(self)
+    }
+
+    pub fn hash(&self) -> Result<Hash, ChainError> {
+        Ok(sha256(&self.canonical_bytes()?))
+    }
+}
+
+impl From<Transaction> for TransactionEnvelope {
+    fn from(t: Transaction) -> Self {
+        TransactionEnvelope::V1(t)
+    }
+}
+
 /// A transaction bundled with its author's public key and signature.
+///
+/// The `tx` field is the versioned envelope so the signed bytes carry an
+/// explicit schema tag. Existing call sites that pass a bare
+/// `Transaction::X { .. }` keep working via the `From<Transaction>`
+/// conversion in `SignedTx::sign`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedTx {
-    pub tx: Transaction,
+    pub tx: TransactionEnvelope,
     pub signer: PublicKey,
     pub signature: Signature,
 }
 
 impl SignedTx {
-    /// Sign a `Transaction` with the given `Signer`.
-    pub fn sign<S: Signer>(tx: Transaction, signer: &S) -> Result<Self, ChainError> {
-        let msg = tx.canonical_bytes()?;
+    /// Sign anything convertible into a `TransactionEnvelope`
+    /// (`Transaction` auto-wraps as V1).
+    pub fn sign<T, S>(tx: T, signer: &S) -> Result<Self, ChainError>
+    where
+        T: Into<TransactionEnvelope>,
+        S: Signer,
+    {
+        let envelope: TransactionEnvelope = tx.into();
+        let msg = envelope.canonical_bytes()?;
         let signature = signer.sign(&msg);
         Ok(SignedTx {
-            tx,
+            tx: envelope,
             signer: signer.public_key(),
             signature,
         })
@@ -175,5 +244,10 @@ impl SignedTx {
     /// Address derived from the signer's public key.
     pub fn signer_address(&self) -> Address {
         Address::from_public_key(&self.signer)
+    }
+
+    /// Shortcut: the inner `Transaction` payload.
+    pub fn inner(&self) -> &Transaction {
+        self.tx.as_inner()
     }
 }

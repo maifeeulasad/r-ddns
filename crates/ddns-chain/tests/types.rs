@@ -1,7 +1,7 @@
 // Chain type tests.
 // Author: Maifee Ul Asad <maifeeulasad@gmail.com>
 
-use ddns_chain::{Block, Genesis, Role, SignedTx, Transaction};
+use ddns_chain::{Block, Genesis, Role, SignedTx, Transaction, TransactionEnvelope};
 use ddns_chain::registry::RegistryId;
 use ddns_crypto::{Address, KeyPair};
 
@@ -40,10 +40,10 @@ fn tampered_tx_fails_verify() {
     };
     let mut signed = SignedTx::sign(tx, &kp).unwrap();
     // Tamper with payload after signing.
-    signed.tx = Transaction::CreateRegistry {
+    signed.tx = TransactionEnvelope::V1(Transaction::CreateRegistry {
         owner: Address::from_public_key(&kp.public()),
         nonce: 999,
-    };
+    });
     assert!(signed.verify_signature().is_err());
 }
 
@@ -64,6 +64,26 @@ fn block_builds_and_verifies() {
 
     block.verify_signature().expect("block sig");
     block.verify_tx_root().expect("tx root");
+}
+
+#[test]
+fn signed_bytes_carry_schema_version() {
+    // A signed tx's canonical bytes include the envelope tag, so two
+    // txs with identical inner payloads but different version tags
+    // produce different signatures / hashes. This is the invariant
+    // that lets a future V2 land without colliding with historic V1.
+    let kp = KeyPair::generate();
+    let inner = Transaction::CreateRegistry {
+        owner: Address::from_public_key(&kp.public()),
+        nonce: 0,
+    };
+    let signed = SignedTx::sign(inner.clone(), &kp).unwrap();
+    let raw_inner_bytes = inner.canonical_bytes().unwrap();
+    let envelope_bytes = signed.tx.canonical_bytes().unwrap();
+    assert_ne!(
+        raw_inner_bytes, envelope_bytes,
+        "envelope must prepend a schema tag that distinguishes it from a bare Transaction",
+    );
 }
 
 #[test]

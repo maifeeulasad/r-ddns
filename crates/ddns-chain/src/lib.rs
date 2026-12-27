@@ -33,7 +33,7 @@ pub mod transition;
 pub use error::ChainError;
 pub use role::Role;
 pub use registry::{RegistryId, RegistryRecord};
-pub use tx::{DomainRecord, SignedTx, Transaction};
+pub use tx::{DomainRecord, SignedTx, Transaction, TransactionEnvelope};
 pub use block::{Block, BlockHeader};
 pub use genesis::Genesis;
 pub use staged::StagedState;
