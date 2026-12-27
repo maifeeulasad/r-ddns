@@ -150,7 +150,12 @@ async fn spawn_peer(
     // Reader loop.
     let peers_cl = peers.clone();
     let seen_cl = seen.clone();
+    let chain_id_cl = chain_id.clone();
     let reader = tokio::spawn(async move {
+        // Peers must prove they're on this chain before any tx/block
+        // crosses into our mempool. Until the first Hello matches, we
+        // drop every frame.
+        let mut handshook = false;
         loop {
             // tokio's split gives us a ReadHalf, but our helper takes a
             // &mut TcpStream. Reimplement framing on ReadHalf inline.
@@ -175,6 +180,25 @@ async fn spawn_peer(
                     continue;
                 }
             };
+
+            if let NetworkMessage::Hello { chain_id: peer_id } = &msg {
+                if peer_id != &chain_id_cl {
+                    warn!(
+                        peer = %addr,
+                        expected = %chain_id_cl,
+                        got = %peer_id,
+                        "chain_id mismatch; dropping peer",
+                    );
+                    break;
+                }
+                handshook = true;
+                // Hello is not re-flooded and not surfaced to the node.
+                continue;
+            }
+            if !handshook {
+                warn!(peer = %addr, kind = msg.kind(), "pre-handshake frame; dropping peer");
+                break;
+            }
 
             // Dedup.
             let digest = msg.digest();
