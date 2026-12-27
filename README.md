@@ -101,6 +101,18 @@ cargo test --workspace
 Coverage spans crypto round-trips, role enforcement, state transitions, PoA lifecycle,
 two-node gossip propagation, and the chain-backed DNS resolver.
 
+## VM test / real-traffic proof
+
+See [docs/vm-test.md](docs/vm-test.md) for the full procedure that
+installs r-ddns as the VM's system DNS resolver (safely, with an
+auto-revert deadman timer) and proves it on real `curl` traffic.
+Supporting scripts live in [`scripts/`](scripts/):
+
+- `vm-safety.sh` arms a time-boxed revert via `atd` before DNS is touched.
+- `vm-install-dns.sh` points `/etc/resolv.conf` at r-ddns only after
+  preflight checks pass; auto-reverts if post-install sanity fails.
+- `make-genesis.sh` builds a one-admin genesis.json from a keygen output.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
