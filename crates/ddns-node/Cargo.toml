@@ -1,0 +1,33 @@
+# ddns-node: integrated node binary.
+# Author: Maifee Ul Asad <maifeeulasad@gmail.com>
+
+[package]
+name = "ddns-node"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Composes chain + consensus + p2p into a running r-ddns node."
+
+[[bin]]
+name = "ddns-node"
+path = "src/main.rs"
+
+[dependencies]
+ddns-crypto    = { workspace = true }
+ddns-chain     = { workspace = true }
+ddns-consensus = { workspace = true }
+ddns-p2p       = { workspace = true }
+tokio          = { workspace = true }
+serde          = { workspace = true }
+serde_json     = { workspace = true }
+clap           = { workspace = true }
+anyhow         = { workspace = true }
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono         = { workspace = true }
+hex            = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

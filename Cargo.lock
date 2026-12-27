@@ -365,6 +365,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ddns-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "ddns-chain",
+ "ddns-consensus",
+ "ddns-crypto",
+ "ddns-p2p",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ddns-p2p"
 version = "0.1.0"
 dependencies = [
