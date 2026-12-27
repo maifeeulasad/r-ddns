@@ -1,0 +1,7 @@
+# Author: Maifee Ul Asad <maifeeulasad@gmail.com>
+/target
+Cargo.lock.bak
+*.swp
+.DS_Store
+/data
+/.devnet
