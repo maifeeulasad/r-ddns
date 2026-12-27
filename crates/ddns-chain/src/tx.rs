@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::encode;
 use crate::error::ChainError;
+use crate::record::{DnsRecord, RecordKind};
 use crate::registry::RegistryId;
 use crate::role::Role;
 
@@ -79,6 +80,33 @@ pub enum Transaction {
         admin: PublicKey,
         nonce: u64,
     },
+
+    /// Registry owner: create a typed DNS record (A/AAAA/CNAME/TXT).
+    /// A records are also expressible via RegisterDomain for backward
+    /// compatibility; both paths write to the same physical storage.
+    RegisterRecord {
+        registry: RegistryId,
+        name: String,
+        record: DnsRecord,
+        nonce: u64,
+    },
+
+    /// Registry owner: replace the value of an existing record
+    /// identified by (name, kind-of-new-value).
+    UpdateRecord {
+        registry: RegistryId,
+        name: String,
+        record: DnsRecord,
+        nonce: u64,
+    },
+
+    /// Registry owner: remove a record of a specific kind.
+    UnregisterRecord {
+        registry: RegistryId,
+        name: String,
+        kind: RecordKind,
+        nonce: u64,
+    },
 }
 
 impl Transaction {
@@ -93,6 +121,9 @@ impl Transaction {
             Transaction::UnregisterDomain { .. } => "UnregisterDomain",
             Transaction::AddAdmin { .. }         => "AddAdmin",
             Transaction::RemoveAdmin { .. }      => "RemoveAdmin",
+            Transaction::RegisterRecord { .. }   => "RegisterRecord",
+            Transaction::UpdateRecord { .. }     => "UpdateRecord",
+            Transaction::UnregisterRecord { .. } => "UnregisterRecord",
         }
     }
 
@@ -110,7 +141,10 @@ impl Transaction {
 
             Transaction::RegisterDomain { .. }
             | Transaction::UpdateDomain { .. }
-            | Transaction::UnregisterDomain { .. } => Role::RegistryOwner,
+            | Transaction::UnregisterDomain { .. }
+            | Transaction::RegisterRecord { .. }
+            | Transaction::UpdateRecord { .. }
+            | Transaction::UnregisterRecord { .. } => Role::RegistryOwner,
         }
     }
 
@@ -124,7 +158,10 @@ impl Transaction {
             | Transaction::UpdateDomain { nonce, .. }
             | Transaction::UnregisterDomain { nonce, .. }
             | Transaction::AddAdmin { nonce, .. }
-            | Transaction::RemoveAdmin { nonce, .. } => *nonce,
+            | Transaction::RemoveAdmin { nonce, .. }
+            | Transaction::RegisterRecord { nonce, .. }
+            | Transaction::UpdateRecord { nonce, .. }
+            | Transaction::UnregisterRecord { nonce, .. } => *nonce,
         }
     }
 

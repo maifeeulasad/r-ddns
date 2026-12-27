@@ -16,6 +16,7 @@ use ddns_crypto::{Address, PublicKey};
 
 use crate::error::ChainError;
 use crate::genesis::Genesis;
+use crate::record::{DnsRecord, RecordKind};
 use crate::registry::{RegistryId, RegistryRecord};
 use crate::role::Role;
 use crate::state::StateMut;
@@ -78,6 +79,15 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
             }
             Transaction::AddAdmin { new_admin, .. } => self.apply_add_admin(stx, new_admin),
             Transaction::RemoveAdmin { admin, .. } => self.apply_remove_admin(stx, admin),
+            Transaction::RegisterRecord { registry, name, record, .. } => {
+                self.apply_register_record(stx, registry, name, record)
+            }
+            Transaction::UpdateRecord { registry, name, record, .. } => {
+                self.apply_update_record(stx, registry, name, record)
+            }
+            Transaction::UnregisterRecord { registry, name, kind, .. } => {
+                self.apply_unregister_record(stx, registry, name, *kind)
+            }
         }?;
 
         // (5) Commit the nonce bump last: if any op above failed, the
@@ -272,6 +282,71 @@ impl<'a, S: StateMut> StateTransition<'a, S> {
             )));
         }
         self.state.delete_domain(registry, domain)
+    }
+
+    // ---------- typed records ------------------------------------------------
+
+    fn apply_register_record(
+        &self,
+        stx: &SignedTx,
+        registry: &RegistryId,
+        name: &str,
+        record: &DnsRecord,
+    ) -> Result<(), ChainError> {
+        self.require_registry_owner(stx, registry, "RegisterRecord")?;
+        validate_domain(name)?;
+        record.validate().map_err(ChainError::InvalidTx)?;
+        if self
+            .state
+            .get_record(registry, name, record.kind())?
+            .is_some()
+        {
+            return Err(ChainError::InvalidTx(format!(
+                "{} record for {name} already registered in {registry}",
+                record.kind().as_str()
+            )));
+        }
+        self.state.put_record(registry, name, record)
+    }
+
+    fn apply_update_record(
+        &self,
+        stx: &SignedTx,
+        registry: &RegistryId,
+        name: &str,
+        record: &DnsRecord,
+    ) -> Result<(), ChainError> {
+        self.require_registry_owner(stx, registry, "UpdateRecord")?;
+        validate_domain(name)?;
+        record.validate().map_err(ChainError::InvalidTx)?;
+        if self
+            .state
+            .get_record(registry, name, record.kind())?
+            .is_none()
+        {
+            return Err(ChainError::InvalidTx(format!(
+                "{} record for {name} not registered in {registry}",
+                record.kind().as_str()
+            )));
+        }
+        self.state.put_record(registry, name, record)
+    }
+
+    fn apply_unregister_record(
+        &self,
+        stx: &SignedTx,
+        registry: &RegistryId,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(), ChainError> {
+        self.require_registry_owner(stx, registry, "UnregisterRecord")?;
+        if self.state.get_record(registry, name, kind)?.is_none() {
+            return Err(ChainError::InvalidTx(format!(
+                "{} record for {name} not registered in {registry}",
+                kind.as_str()
+            )));
+        }
+        self.state.delete_record(registry, name, kind)
     }
 }
 

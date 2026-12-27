@@ -2,8 +2,8 @@
 // Author: Maifee Ul Asad <maifeeulasad@gmail.com>
 
 use ddns_chain::{
-    registry::RegistryId, DomainRecord, Genesis, MemState, SignedTx, StateMut, StateTransition,
-    StateView, Transaction,
+    registry::RegistryId, DnsRecord, DomainRecord, Genesis, MemState, RecordKind, SignedTx,
+    StateMut, StateTransition, StateView, Transaction,
 };
 use ddns_crypto::{Address, KeyPair};
 
@@ -556,6 +556,135 @@ fn reverse_index_finds_domain_across_registries() {
     .unwrap();
     let hits = st.resolve_domain_everywhere("shared.example").unwrap();
     assert!(hits.is_empty());
+}
+
+#[test]
+fn register_record_round_trip_all_four_kinds() {
+    let (g, admin, owner, st) = setup();
+    let owner_addr = Address::from_public_key(&owner.public());
+    let id = RegistryId::new(owner_addr);
+    let tr = StateTransition::new(&st, &g, 1);
+
+    // Admin creates the registry.
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::CreateRegistry { owner: owner_addr, nonce: 0 },
+            &admin,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Owner registers one of each record kind.
+    let records = [
+        DnsRecord::A("1.2.3.4".into()),
+        DnsRecord::Aaaa("2001:db8::1".into()),
+        DnsRecord::Cname("target.example".into()),
+        DnsRecord::Txt("v=r-ddns1 hi".into()),
+    ];
+    for (nonce, rec) in records.iter().enumerate() {
+        tr.apply(
+            &SignedTx::sign(
+                Transaction::RegisterRecord {
+                    registry: id,
+                    name: "multi.example".into(),
+                    record: rec.clone(),
+                    nonce: nonce as u64,
+                },
+                &owner,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    // Round-trip: each kind readable, cross-registry index sees them.
+    assert_eq!(
+        st.get_record(&id, "multi.example", RecordKind::A).unwrap(),
+        Some(DnsRecord::A("1.2.3.4".into()))
+    );
+    assert_eq!(
+        st.get_record(&id, "multi.example", RecordKind::Aaaa)
+            .unwrap(),
+        Some(DnsRecord::Aaaa("2001:db8::1".into()))
+    );
+    assert_eq!(
+        st.get_record(&id, "multi.example", RecordKind::Cname)
+            .unwrap(),
+        Some(DnsRecord::Cname("target.example".into()))
+    );
+    assert_eq!(
+        st.get_record(&id, "multi.example", RecordKind::Txt)
+            .unwrap(),
+        Some(DnsRecord::Txt("v=r-ddns1 hi".into()))
+    );
+
+    // Reverse index returns correct typed records.
+    let aaaa = st
+        .resolve_records_everywhere("multi.example", RecordKind::Aaaa)
+        .unwrap();
+    assert_eq!(aaaa.len(), 1);
+    assert_eq!(aaaa[0].1, DnsRecord::Aaaa("2001:db8::1".into()));
+
+    // Garbage payloads are rejected.
+    let bad = SignedTx::sign(
+        Transaction::RegisterRecord {
+            registry: id,
+            name: "bad.example".into(),
+            record: DnsRecord::Aaaa("not-a-v6".into()),
+            nonce: 4,
+        },
+        &owner,
+    )
+    .unwrap();
+    assert!(tr.apply(&bad).is_err());
+
+    // Update replaces in-kind; A unchanged.
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::UpdateRecord {
+                registry: id,
+                name: "multi.example".into(),
+                record: DnsRecord::Txt("v=r-ddns2 updated".into()),
+                nonce: 4,
+            },
+            &owner,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st.get_record(&id, "multi.example", RecordKind::Txt)
+            .unwrap(),
+        Some(DnsRecord::Txt("v=r-ddns2 updated".into()))
+    );
+    assert_eq!(
+        st.get_record(&id, "multi.example", RecordKind::A).unwrap(),
+        Some(DnsRecord::A("1.2.3.4".into()))
+    );
+
+    // Unregister removes one kind only.
+    tr.apply(
+        &SignedTx::sign(
+            Transaction::UnregisterRecord {
+                registry: id,
+                name: "multi.example".into(),
+                kind: RecordKind::Cname,
+                nonce: 5,
+            },
+            &owner,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(st
+        .get_record(&id, "multi.example", RecordKind::Cname)
+        .unwrap()
+        .is_none());
+    assert!(st
+        .get_record(&id, "multi.example", RecordKind::Aaaa)
+        .unwrap()
+        .is_some());
 }
 
 #[test]

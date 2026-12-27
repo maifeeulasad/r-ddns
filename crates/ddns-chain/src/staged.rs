@@ -20,10 +20,11 @@ use ddns_crypto::{sha256, Address, Hash, PublicKey};
 
 use crate::codec::{decode, encode};
 use crate::error::ChainError;
+use crate::record::{DnsRecord, RecordKind};
 use crate::registry::{RegistryId, RegistryRecord};
 use crate::state::{
-    adm_key, all_dom_prefix, dom_key, dom_prefix_for, non_key, reg_key, reg_prefix, StateMut,
-    StateView,
+    adm_key, all_dom_prefix, dom_key, dom_prefix_for, non_key, rec_key, rec_prefix_for_reg,
+    reg_key, StateMut, StateView,
 };
 
 #[derive(Clone)]
@@ -34,12 +35,14 @@ enum Op<T> {
 
 #[derive(Default)]
 struct Overlay {
-    // Keyed on the same reg_key/dom_key/non_key/adm_key byte layout that
-    // SledState and MemState use, so a BTreeMap scan yields canonical order.
+    // Keyed on the same reg_key/dom_key/non_key/adm_key/rec_key/ridx_key
+    // byte layout that SledState and MemState use, so a BTreeMap scan
+    // yields canonical order.
     registries: BTreeMap<Vec<u8>, Op<Vec<u8>>>, // Op<bincode(RegistryRecord)>
     domains: BTreeMap<Vec<u8>, Op<String>>,
     nonces: BTreeMap<Vec<u8>, u64>, // puts only; nonces are never deleted
     admins: BTreeMap<Vec<u8>, Op<Vec<u8>>>, // Op<bincode(PublicKey)>
+    records: BTreeMap<Vec<u8>, Op<Vec<u8>>>, // Op<bincode(DnsRecord)>, non-A only
 }
 
 pub struct StagedState<'a, B: StateView + ?Sized> {
@@ -126,6 +129,25 @@ impl<'a, B: StateView + ?Sized> StagedState<'a, B> {
             }
         }
 
+        for (k, op) in o.records {
+            // rec_key: "rec:" (4) + 20 addr + 1 kind + name
+            debug_assert!(k.len() > 4 + 20 + 1 && k.starts_with(b"rec:"));
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes.copy_from_slice(&k[4..4 + 20]);
+            let id = RegistryId::new(Address(addr_bytes));
+            let kind = RecordKind::from_u8(k[4 + 20])
+                .ok_or_else(|| ChainError::State(format!("bad kind byte {}", k[4 + 20])))?;
+            let name = std::str::from_utf8(&k[4 + 20 + 1..])
+                .map_err(|e| ChainError::State(format!("record name utf8: {e}")))?;
+            match op {
+                Op::Put(bytes) => {
+                    let rec: DnsRecord = decode(&bytes)?;
+                    target.put_record_raw(&id, name, &rec)?;
+                }
+                Op::Delete => target.delete_record_raw(&id, name, kind)?,
+            }
+        }
+
         target.commit()
     }
 
@@ -162,6 +184,35 @@ impl<'a, B: StateView + ?Sized> StagedState<'a, B> {
         }
         let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
         for (k, op) in &o.admins {
+            match op {
+                Op::Put(bytes) => {
+                    merged.insert(k.clone(), Some(bytes.clone()));
+                }
+                Op::Delete => {
+                    merged.insert(k.clone(), None);
+                }
+            }
+        }
+        drop(o);
+        for (k, v) in &merged {
+            if let Some(b) = v {
+                f(k, b);
+            }
+        }
+        Ok(())
+    }
+
+    fn each_record<F: FnMut(&[u8], &[u8])>(&self, mut f: F) -> Result<(), ChainError> {
+        // Union: non-A records from every base registry, merged with
+        // overlay edits.
+        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for r in self.base.list_registries()? {
+            for (name, rec) in self.base.list_records_non_a(&r.id)? {
+                merged.insert(rec_key(&r.id, rec.kind(), &name), Some(encode(&rec)?));
+            }
+        }
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        for (k, op) in &o.records {
             match op {
                 Op::Put(bytes) => {
                     merged.insert(k.clone(), Some(bytes.clone()));
@@ -349,6 +400,115 @@ impl<'a, B: StateView + ?Sized> StateView for StagedState<'a, B> {
         self.base.is_admin(addr)
     }
 
+    fn get_record(
+        &self,
+        id: &RegistryId,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<Option<DnsRecord>, ChainError> {
+        if kind == RecordKind::A {
+            return Ok(self.get_domain(id, name)?.map(DnsRecord::A));
+        }
+        let k = rec_key(id, kind, name);
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        if let Some(op) = o.records.get(&k) {
+            return match op {
+                Op::Put(bytes) => Ok(Some(decode(bytes)?)),
+                Op::Delete => Ok(None),
+            };
+        }
+        drop(o);
+        self.base.get_record(id, name, kind)
+    }
+
+    fn list_records_non_a(
+        &self,
+        id: &RegistryId,
+    ) -> Result<Vec<(String, DnsRecord)>, ChainError> {
+        let prefix = rec_prefix_for_reg(id);
+        let mut map: BTreeMap<Vec<u8>, Option<DnsRecord>> = BTreeMap::new();
+        for (name, rec) in self.base.list_records_non_a(id)? {
+            map.insert(rec_key(id, rec.kind(), &name), Some(rec));
+        }
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        for (k, op) in o.records.range(prefix.clone()..) {
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            match op {
+                Op::Put(bytes) => {
+                    map.insert(k.clone(), Some(decode(bytes)?));
+                }
+                Op::Delete => {
+                    map.insert(k.clone(), None);
+                }
+            }
+        }
+        drop(o);
+        let mut out = Vec::new();
+        for (k, v) in map {
+            if let Some(rec) = v {
+                // k = rec_prefix_for_reg (24) + kind byte (1) + name bytes
+                let name =
+                    String::from_utf8_lossy(&k[prefix.len() + 1..]).into_owned();
+                out.push((name, rec));
+            }
+        }
+        Ok(out)
+    }
+
+    fn resolve_records_everywhere(
+        &self,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<Vec<(RegistryId, DnsRecord)>, ChainError> {
+        if kind == RecordKind::A {
+            return Ok(self
+                .resolve_domain_everywhere(name)?
+                .into_iter()
+                .map(|(r, ip)| (r, DnsRecord::A(ip)))
+                .collect());
+        }
+        // Base already uses its own ridx prefix scan; merge with
+        // overlay-level edits for this (name, kind).
+        let mut map: BTreeMap<[u8; 20], Option<DnsRecord>> = BTreeMap::new();
+        for (id, rec) in self.base.resolve_records_everywhere(name, kind)? {
+            map.insert(id.as_address().0, Some(rec));
+        }
+        let o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        for (k, op) in &o.records {
+            // rec_key: "rec:" (4) + 20 addr + 1 kind + name
+            if k.len() < 4 + 20 + 1 || !k.starts_with(b"rec:") {
+                continue;
+            }
+            if k[4 + 20] != kind.as_u8() {
+                continue;
+            }
+            let rec_name = match std::str::from_utf8(&k[4 + 20 + 1..]) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if rec_name != name {
+                continue;
+            }
+            let mut addr = [0u8; 20];
+            addr.copy_from_slice(&k[4..4 + 20]);
+            match op {
+                Op::Put(bytes) => {
+                    map.insert(addr, Some(decode(bytes)?));
+                }
+                Op::Delete => {
+                    map.insert(addr, None);
+                }
+            }
+        }
+        drop(o);
+        Ok(map
+            .into_iter()
+            .filter_map(|(a, v)| v.map(|rec| (RegistryId::new(Address(a)), rec)))
+            .collect())
+    }
+
     fn resolve_domain_everywhere(
         &self,
         target_domain: &str,
@@ -420,12 +580,18 @@ impl<'a, B: StateView + ?Sized> StateView for StagedState<'a, B> {
     }
 
     fn state_root(&self) -> Result<Hash, ChainError> {
+        // Order MUST match MemState::state_root and SledState::state_root:
+        // reg → dom → rec → non → adm.
         let mut buf = Vec::with_capacity(4096);
         self.each_registry(|k, v| {
             buf.extend_from_slice(k);
             buf.extend_from_slice(v);
         })?;
         self.each_domain(|k, v| {
+            buf.extend_from_slice(k);
+            buf.extend_from_slice(v);
+        })?;
+        self.each_record(|k, v| {
             buf.extend_from_slice(k);
             buf.extend_from_slice(v);
         })?;
@@ -453,11 +619,15 @@ impl<'a, B: StateView + ?Sized> StateMut for StagedState<'a, B> {
         // Enumerate every domain currently visible under this registry
         // (base + overlay) and mark each as Delete, so the staged view
         // reflects the cascade even before commit_to fires.
-        let visible = self.list_domains(id)?;
+        let visible_domains = self.list_domains(id)?;
+        let visible_records = self.list_records_non_a(id)?;
         let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
         o.registries.insert(reg_key(id), Op::Delete);
-        for (domain, _ip) in visible {
+        for (domain, _ip) in visible_domains {
             o.domains.insert(dom_key(id, &domain), Op::Delete);
+        }
+        for (name, rec) in visible_records {
+            o.records.insert(rec_key(id, rec.kind(), &name), Op::Delete);
         }
         Ok(())
     }
@@ -472,6 +642,32 @@ impl<'a, B: StateView + ?Sized> StateMut for StagedState<'a, B> {
     fn delete_domain(&self, id: &RegistryId, domain: &str) -> Result<(), ChainError> {
         let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
         o.domains.insert(dom_key(id, domain), Op::Delete);
+        Ok(())
+    }
+
+    fn put_record_raw(
+        &self,
+        id: &RegistryId,
+        name: &str,
+        record: &DnsRecord,
+    ) -> Result<(), ChainError> {
+        let kind = record.kind();
+        debug_assert!(kind != RecordKind::A);
+        let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        o.records
+            .insert(rec_key(id, kind, name), Op::Put(encode(record)?));
+        Ok(())
+    }
+
+    fn delete_record_raw(
+        &self,
+        id: &RegistryId,
+        name: &str,
+        kind: RecordKind,
+    ) -> Result<(), ChainError> {
+        debug_assert!(kind != RecordKind::A);
+        let mut o = self.overlay.lock().map_err(|e| ChainError::State(e.to_string()))?;
+        o.records.insert(rec_key(id, kind, name), Op::Delete);
         Ok(())
     }
 
@@ -505,6 +701,5 @@ impl<'a, B: StateView + ?Sized> StateMut for StagedState<'a, B> {
 // build configurations.
 #[allow(dead_code)]
 fn _touch() {
-    let _ = reg_prefix();
     let _ = all_dom_prefix();
 }

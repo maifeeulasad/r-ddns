@@ -22,6 +22,7 @@
 pub mod error;
 pub mod role;
 pub mod registry;
+pub mod record;
 pub mod tx;
 pub mod block;
 pub mod genesis;
@@ -32,6 +33,7 @@ pub mod transition;
 
 pub use error::ChainError;
 pub use role::Role;
+pub use record::{DnsRecord, RecordKind};
 pub use registry::{RegistryId, RegistryRecord};
 pub use tx::{DomainRecord, SignedTx, Transaction, TransactionEnvelope};
 pub use block::{Block, BlockHeader};

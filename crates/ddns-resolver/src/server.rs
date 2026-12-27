@@ -17,14 +17,15 @@
 // DNS. A single misconfiguration or unreachable chain peer would blackhole
 // every lookup on the host.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use ddns_chain::{DnsRecord, RecordKind};
 use hickory_proto::op::{Header, Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::{A, AAAA, CNAME, TXT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use tokio::net::UdpSocket;
@@ -115,27 +116,75 @@ async fn handle_query(
     for q in req.queries() {
         resp.add_query(q.clone());
 
-        let name = q.name().to_string();
-        let domain = name.trim_end_matches('.').to_string();
+        let qname = q.name().to_string();
+        let name = qname.trim_end_matches('.').to_string();
 
-        if q.query_type() != RecordType::A {
-            // Non-A: let upstream handle it if available; else NotImp.
+        let kind = match q.query_type() {
+            RecordType::A => Some(RecordKind::A),
+            RecordType::AAAA => Some(RecordKind::Aaaa),
+            RecordType::CNAME => Some(RecordKind::Cname),
+            RecordType::TXT => Some(RecordKind::Txt),
+            _ => None, // any other type → defer to upstream
+        };
+        let Some(kind) = kind else {
             continue;
-        }
+        };
 
-        let hits = resolver.resolve_all(&domain);
-        for ip in hits {
-            let parsed = match IpAddr::from_str(&ip) {
-                Ok(IpAddr::V4(v4)) => v4,
-                _ => {
-                    debug!(ip, "skip non-v4");
-                    continue;
+        let hits = resolver.resolve_records(&name, kind);
+        let fqdn = Name::from_utf8(&qname).map_err(|e| anyhow!("name: {e}"))?;
+        for rec in hits {
+            match rec {
+                DnsRecord::A(ip) => {
+                    let Ok(IpAddr::V4(v4)) = IpAddr::from_str(&ip) else {
+                        debug!(?ip, "skip malformed A");
+                        continue;
+                    };
+                    resp.add_answer(Record::from_rdata(
+                        fqdn.clone(),
+                        TTL,
+                        RData::A(A(v4)),
+                    ));
+                    chain_hit = true;
                 }
-            };
-            let fqdn = Name::from_utf8(&name).map_err(|e| anyhow!("name: {e}"))?;
-            let rec = Record::from_rdata(fqdn, TTL, RData::A(A(Ipv4Addr::from(parsed.octets()))));
-            resp.add_answer(rec);
-            chain_hit = true;
+                DnsRecord::Aaaa(ip) => {
+                    let Ok(IpAddr::V6(v6)) = IpAddr::from_str(&ip) else {
+                        debug!(?ip, "skip malformed AAAA");
+                        continue;
+                    };
+                    resp.add_answer(Record::from_rdata(
+                        fqdn.clone(),
+                        TTL,
+                        RData::AAAA(AAAA(Ipv6Addr::from(v6.octets()))),
+                    ));
+                    chain_hit = true;
+                }
+                DnsRecord::Cname(target) => {
+                    let Ok(tgt) = Name::from_utf8(&target) else {
+                        debug!(?target, "skip malformed CNAME");
+                        continue;
+                    };
+                    resp.add_answer(Record::from_rdata(
+                        fqdn.clone(),
+                        TTL,
+                        RData::CNAME(CNAME(tgt)),
+                    ));
+                    chain_hit = true;
+                }
+                DnsRecord::Txt(text) => {
+                    // RFC-1035 §3.3.14: each <character-string> ≤ 255 bytes.
+                    let parts: Vec<String> = text
+                        .as_bytes()
+                        .chunks(255)
+                        .map(|c| String::from_utf8_lossy(c).into_owned())
+                        .collect();
+                    resp.add_answer(Record::from_rdata(
+                        fqdn.clone(),
+                        TTL,
+                        RData::TXT(TXT::new(parts)),
+                    ));
+                    chain_hit = true;
+                }
+            }
         }
     }
 

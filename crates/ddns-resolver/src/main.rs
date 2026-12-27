@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use ddns_chain::{registry::RegistryId, Genesis, SignedTx, Transaction};
+use ddns_chain::{registry::RegistryId, DnsRecord, Genesis, SignedTx, Transaction};
 use ddns_crypto::{Address, KeyPair};
 use ddns_node::{Node, NodeConfig};
 use ddns_resolver::{ChainResolver, DnsServer};
@@ -45,10 +45,15 @@ struct Cli {
     #[arg(long)]
     upstream: Option<SocketAddr>,
 
-    /// Seed one or more (domain=ip) registrations at startup, acting as
-    /// admin. Requires this node to be an admin & authority in the given
-    /// genesis. Mainly for self-contained demos on a single VM.
-    /// Example: --bootstrap r-ddns.local=127.0.0.1 --bootstrap vm.local=10.0.0.1
+    /// Seed one or more records at startup, acting as admin. Requires
+    /// this node to be an admin & authority in the given genesis.
+    ///
+    /// Format (type optional, defaults to A):
+    ///   NAME=VALUE                → A record,     e.g. example.com=1.2.3.4
+    ///   A:NAME=IP                 → A record
+    ///   AAAA:NAME=IPV6            → AAAA record,  e.g. AAAA:example.com=2001:db8::1
+    ///   CNAME:NAME=TARGET         → CNAME record, e.g. CNAME:www.example.com=example.com
+    ///   TXT:NAME=TEXT             → TXT record,   e.g. TXT:example.com=v=spf1
     #[arg(long)]
     bootstrap: Vec<String>,
 }
@@ -135,27 +140,88 @@ async fn seed_bootstrap(node: &Node, pairs: &[String]) -> Result<()> {
     }
 
     for (idx, raw) in pairs.iter().enumerate() {
-        let (domain, ip) = match raw.split_once('=') {
+        let parsed = match parse_bootstrap_entry(raw) {
             Some(p) => p,
             None => {
-                tracing::warn!(raw, "bootstrap entry missing '=' - skipping");
+                tracing::warn!(raw, "bootstrap entry malformed - skipping");
                 continue;
             }
         };
-        let tx = SignedTx::sign(
-            Transaction::RegisterDomain {
-                registry: registry_id,
-                domain: domain.to_string(),
-                ip: ip.to_string(),
-                nonce: 1 + idx as u64,
-            },
-            &node.key,
-        )
-        .map_err(|e| anyhow::anyhow!("sign: {e}"))?;
+        let nonce = 1 + idx as u64;
+        let tx = match parsed {
+            BootstrapEntry::ARecord { domain, ip } => SignedTx::sign(
+                Transaction::RegisterDomain {
+                    registry: registry_id,
+                    domain: domain.clone(),
+                    ip: ip.clone(),
+                    nonce,
+                },
+                &node.key,
+            )
+            .map_err(|e| anyhow::anyhow!("sign: {e}"))?,
+            BootstrapEntry::Typed { name, record } => SignedTx::sign(
+                Transaction::RegisterRecord {
+                    registry: registry_id,
+                    name: name.clone(),
+                    record: record.clone(),
+                    nonce,
+                },
+                &node.key,
+            )
+            .map_err(|e| anyhow::anyhow!("sign: {e}"))?,
+        };
         node.submit_local_tx(tx).await?;
-        tracing::info!(domain, ip, "bootstrap register queued");
+        tracing::info!(entry = raw, "bootstrap register queued");
     }
     Ok(())
+}
+
+enum BootstrapEntry {
+    ARecord { domain: String, ip: String },
+    Typed { name: String, record: DnsRecord },
+}
+
+/// Parse a bootstrap entry. Accepts either `name=value` (implicit A)
+/// or `KIND:name=value` where KIND ∈ {A, AAAA, CNAME, TXT}.
+fn parse_bootstrap_entry(raw: &str) -> Option<BootstrapEntry> {
+    // Split kind-prefix, carefully — `TXT:` must be at the very start
+    // and separated by ':' with no space.
+    let (kind, rest) = match raw.split_once(':') {
+        Some((maybe_kind, rest))
+            if matches!(
+                maybe_kind.to_ascii_uppercase().as_str(),
+                "A" | "AAAA" | "CNAME" | "TXT"
+            ) =>
+        {
+            (Some(maybe_kind.to_ascii_uppercase()), rest)
+        }
+        _ => (None, raw),
+    };
+    let (name, value) = rest.split_once('=')?;
+    let name = name.trim().to_string();
+    let value = value.to_string();
+    if name.is_empty() {
+        return None;
+    }
+    match kind.as_deref() {
+        None | Some("A") => Some(BootstrapEntry::ARecord {
+            domain: name,
+            ip: value,
+        }),
+        Some("AAAA") => Some(BootstrapEntry::Typed {
+            name,
+            record: DnsRecord::Aaaa(value),
+        }),
+        Some("CNAME") => Some(BootstrapEntry::Typed {
+            name,
+            record: DnsRecord::Cname(value),
+        }),
+        Some("TXT") => Some(BootstrapEntry::Typed {
+            name,
+            record: DnsRecord::Txt(value),
+        }),
+        _ => None,
+    }
 }
 
 // trait import used above
