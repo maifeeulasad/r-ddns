@@ -12,8 +12,26 @@ use std::fmt;
 use crate::error::CryptoError;
 
 /// A public (verifying) key. 32 bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Serialized as a lowercase hex string so human-authored JSON config
+/// (genesis.json, API payloads) stays readable. Bincode uses the same
+/// hex representation; every encoded form is thus deterministic and
+/// easy to inspect.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PublicKey(pub [u8; 32]);
+
+impl Serialize for PublicKey {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for PublicKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        PublicKey::from_hex(&s).map_err(DeError::custom)
+    }
+}
 
 impl PublicKey {
     pub fn to_hex(&self) -> String {

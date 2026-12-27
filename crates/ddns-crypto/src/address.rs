@@ -5,7 +5,7 @@
 // identifier that doesn't leak the full key, suitable for state keys and
 // human-facing identifiers.
 
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as DeError, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 use crate::error::CryptoError;
@@ -14,8 +14,24 @@ use crate::keys::PublicKey;
 
 pub const ADDRESS_LEN: usize = 20;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// 20-byte truncation of SHA-256(public_key).
+/// Serializes as a `0x`-prefixed lowercase hex string for human
+/// readability in config files and JSON payloads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Address(pub [u8; ADDRESS_LEN]);
+
+impl Serialize for Address {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Address {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Address::from_hex(&s).map_err(DeError::custom)
+    }
+}
 
 impl Address {
     /// Derive an address from a public key.
