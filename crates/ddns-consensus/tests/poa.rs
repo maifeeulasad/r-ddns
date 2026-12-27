@@ -46,6 +46,65 @@ fn produce_and_apply_block_lifts_head() {
 }
 
 #[test]
+fn failed_tx_in_block_leaves_state_untouched() {
+    use ddns_chain::{registry::RegistryId, StateView};
+    let admin = KeyPair::generate();
+    let owner = KeyPair::generate();
+    let chain = make_chain(&admin);
+    let owner_addr = Address::from_public_key(&owner.public());
+    let id = RegistryId::new(owner_addr);
+
+    // First block: create the registry so we have a stable baseline.
+    let seed = SignedTx::sign(
+        Transaction::CreateRegistry { owner: owner_addr, nonce: 0 },
+        &admin,
+    )
+    .unwrap();
+    chain.produce_block(vec![seed], 1, &admin).unwrap();
+    let head_before = chain.head_height();
+    let hash_before = chain.head_hash();
+
+    // Build a block whose first tx is valid but second tx is bogus
+    // (non-admin trying to delete the registry). The block must be
+    // rejected AND the valid first tx must not have landed.
+    let valid = SignedTx::sign(
+        Transaction::RegisterDomain {
+            registry: id,
+            domain: "a.example".into(),
+            ip: "1.1.1.1".into(),
+            nonce: 0,
+        },
+        &owner,
+    )
+    .unwrap();
+    let stranger = KeyPair::generate();
+    let bogus = SignedTx::sign(
+        Transaction::DeleteRegistry { registry: id, nonce: 0 },
+        &stranger,
+    )
+    .unwrap();
+
+    let err = chain
+        .produce_block(vec![valid, bogus], 2, &admin)
+        .expect_err("block should be rejected");
+    let _ = err;
+
+    // Chain head is unchanged.
+    assert_eq!(chain.head_height(), head_before);
+    assert_eq!(chain.head_hash(), hash_before);
+
+    // And the valid tx DID NOT leak to state.
+    assert!(
+        chain
+            .state
+            .get_domain(&id, "a.example")
+            .unwrap()
+            .is_none(),
+        "partially-applied tx leaked to base state",
+    );
+}
+
+#[test]
 fn block_from_non_authority_rejected() {
     let admin = KeyPair::generate();
     let imposter = KeyPair::generate();

@@ -41,18 +41,21 @@ pub trait StateMut: StateView {
 }
 
 // ---------- key helpers (shared) ---------------------------------------------
+//
+// These are pub(crate) so the staged-state overlay can produce the same
+// canonical byte stream that MemState and SledState use for state_root.
 
-fn reg_key(id: &RegistryId) -> Vec<u8> {
+pub(crate) fn reg_key(id: &RegistryId) -> Vec<u8> {
     let mut k = b"reg:".to_vec();
     k.extend_from_slice(id.as_address().0.as_ref());
     k
 }
 
-fn reg_prefix() -> &'static [u8] {
+pub(crate) fn reg_prefix() -> &'static [u8] {
     b"reg:"
 }
 
-fn dom_key(id: &RegistryId, domain: &str) -> Vec<u8> {
+pub(crate) fn dom_key(id: &RegistryId, domain: &str) -> Vec<u8> {
     let mut k = b"dom:".to_vec();
     k.extend_from_slice(id.as_address().0.as_ref());
     k.push(b':');
@@ -60,14 +63,14 @@ fn dom_key(id: &RegistryId, domain: &str) -> Vec<u8> {
     k
 }
 
-fn dom_prefix_for(id: &RegistryId) -> Vec<u8> {
+pub(crate) fn dom_prefix_for(id: &RegistryId) -> Vec<u8> {
     let mut k = b"dom:".to_vec();
     k.extend_from_slice(id.as_address().0.as_ref());
     k.push(b':');
     k
 }
 
-fn all_dom_prefix() -> &'static [u8] {
+pub(crate) fn all_dom_prefix() -> &'static [u8] {
     b"dom:"
 }
 

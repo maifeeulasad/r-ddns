@@ -13,7 +13,7 @@
 
 use std::sync::Mutex;
 
-use ddns_chain::{Block, Genesis, SignedTx, StateMut, StateTransition};
+use ddns_chain::{Block, Genesis, SignedTx, StagedState, StateMut, StateTransition, StateView};
 use ddns_crypto::{Hash, Signer};
 
 use crate::engine::ConsensusEngine;
@@ -88,21 +88,23 @@ impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
         }
         drop(head);
 
-        // Apply every tx through the chain's authorization rules.
-        let tr = StateTransition::new(&self.state, &self.genesis, block.header.height);
+        // Apply every tx through the chain's authorization rules — but
+        // against a staged overlay over the live state. Nothing hits the
+        // base until all txs pass AND the staged state_root matches the
+        // proposer's claim. A failure here leaves the base untouched, so
+        // the node can simply reject the block and stay on head.
+        let staged = StagedState::new(&self.state);
+        let tr = StateTransition::new(&staged, &self.genesis, block.header.height);
         for stx in &block.txs {
             tr.apply(stx)?;
         }
-
-        // Verify declared state_root matches reality after application.
-        let got_root = self.state.state_root()?;
+        let got_root = staged.state_root()?;
         if got_root != block.header.state_root {
             return Err(ConsensusError::BadStateRoot {
                 height: block.header.height,
             });
         }
-
-        self.state.commit()?;
+        staged.commit_to(&self.state)?;
 
         let hash = block.hash()?;
         let mut head = self.head.lock().unwrap();
@@ -133,18 +135,21 @@ impl<S: StateMut, E: ConsensusEngine> Blockchain<S, E> {
             });
         }
 
-        // Dry-run: apply txs to state, compute root, build block.
-        let tr = StateTransition::new(&self.state, &self.genesis, height);
+        // Dry-run: apply txs to a staged overlay, compute root, build
+        // and self-verify the block, and only then commit to base and
+        // advance head. If any tx fails or the block fails its own
+        // consensus check, no mutations land.
+        let staged = StagedState::new(&self.state);
+        let tr = StateTransition::new(&staged, &self.genesis, height);
         for stx in &txs {
             tr.apply(stx)?;
         }
-        let state_root = self.state.state_root()?;
-        self.state.commit()?;
+        let state_root = staged.state_root()?;
 
         let block = Block::build(height, prev_hash, timestamp_ms, state_root, txs, proposer)?;
-
-        // Consensus-check our own block before advancing head.
         self.engine.validate_proposer(&self.genesis, &block)?;
+
+        staged.commit_to(&self.state)?;
 
         let hash = block.hash()?;
         let mut head = self.head.lock().unwrap();

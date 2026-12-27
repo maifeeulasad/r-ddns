@@ -27,6 +27,7 @@ pub mod block;
 pub mod genesis;
 pub mod codec;
 pub mod state;
+pub mod staged;
 pub mod transition;
 
 pub use error::ChainError;
@@ -35,5 +36,6 @@ pub use registry::{RegistryId, RegistryRecord};
 pub use tx::{DomainRecord, SignedTx, Transaction};
 pub use block::{Block, BlockHeader};
 pub use genesis::Genesis;
+pub use staged::StagedState;
 pub use state::{MemState, SledState, StateMut, StateView};
 pub use transition::StateTransition;
